@@ -6,12 +6,11 @@ import type { Plugin as OpenCode2Plugin } from "@opencode/plugin/promise/plugin"
 
 import {
   closeAgentPane,
-  ensureSelfName,
-  getSelfContext,
+  listLiveAgentRecords,
   listPeers,
-  listWorkspacePanes,
   sendMessage,
   startAgent,
+  type HerdrScope,
 } from "./herdr.ts";
 import {
   COMMUNICATION_CONTRACT,
@@ -60,10 +59,6 @@ type GatewayInput = {
   args?: string[];
 };
 
-function isHerdrEnvironment(): boolean {
-  return process.env.HERDR_ENV === "1" && Boolean(process.env.HERDR_BIN_PATH) && Boolean(process.env.HERDR_PANE_ID);
-}
-
 function failWith(error: unknown, fallback: LinkErrorCode): never {
   throw new Error(formatAgentFacingError(error, fallback), { cause: error });
 }
@@ -90,51 +85,95 @@ function paneDirectories(pane: { cwd?: string; foreground_cwd?: string }): strin
     .map(normalizeDirectory);
 }
 
+/** Bounded ancestry walk: a subagent child session belongs to its root's pane. */
+const MAX_SESSION_ANCESTRY = 32;
+
+type SessionAttribution = { rootSessionID: string; directory: string };
+type SessionScope = { scope: HerdrScope; directory: string };
+
 /** The public V2 API accepts an id/setup object without a runtime SDK import. */
 export const herdrLinkV2Plugin: OpenCode2Plugin = {
   id: "herdr-link",
   async setup(ctx) {
-    if (!isHerdrEnvironment()) return;
-
-    // Identity initialization must not block plugin setup. Tool calls retry resolution.
-    void ensureSelfName().catch(() => {});
     const activatedSessions = new Set<string>();
 
-    /**
-     * Session identity attribution (design contract §3.2). Resolves the calling
-     * session's project directory and proves it identifies exactly one live
-     * pane in the caller's workspace — the caller's own. Directory agreement is
-     * necessary but not sufficient: when several panes share the same project
-     * directory the attribution is ambiguous and the operation fails closed
-     * instead of guessing. Never falls back to the plugin location or the
-     * process working directory.
-     */
-    const resolveSessionDirectory = async (sessionID: string): Promise<string> => {
-      let raw: unknown;
+    const readSession = async (sessionID: string) => {
       try {
-        const session = await ctx.session.get({ sessionID });
-        raw = session?.location?.directory;
+        return await ctx.session.get({ sessionID });
       } catch {
-        throw new HerdrLinkError("SELF_UNNAMED", "session project directory could not be resolved");
+        return undefined;
       }
-      if (typeof raw !== "string" || raw.length === 0) {
-        throw new HerdrLinkError("SELF_UNNAMED", "session project directory could not be resolved");
-      }
-      const directory = normalizeDirectory(raw);
+    };
 
-      const self = await getSelfContext();
-      if (self.workspace_id === "") {
-        throw new HerdrLinkError("SELF_UNNAMED", "caller workspace is unavailable");
+    /**
+     * Session attribution (PROTOCOL.md §6.1, session-attributed grade). Reads
+     * the calling session's project directory and walks `parentID` to the root
+     * session — the session whose pane occupancy Herdr publishes. Never falls
+     * back to the plugin location or the server's working directory.
+     */
+    const readSessionAttribution = async (sessionID: string): Promise<SessionAttribution> => {
+      let session = await readSession(sessionID);
+      if (!session) {
+        throw new HerdrLinkError("SELF_UNNAMED", "calling session could not be resolved");
       }
-      const panes = await listWorkspacePanes(self.workspace_id);
-      const matching = panes.filter((pane) => paneDirectories(pane).includes(directory));
-      if (matching.length !== 1 || matching[0]!.pane_id !== self.pane_id) {
+      const rawDirectory = session.location?.directory;
+      if (typeof rawDirectory !== "string" || rawDirectory.length === 0) {
+        throw new HerdrLinkError("SELF_UNNAMED", "session project directory could not be resolved");
+      }
+      const seen = new Set<string>([session.id]);
+      let rootSessionID = session.id;
+      for (let depth = 0; depth < MAX_SESSION_ANCESTRY; depth += 1) {
+        const parentID = session.parentID;
+        if (!parentID || seen.has(parentID)) break;
+        seen.add(parentID);
+        const parent = await readSession(parentID);
+        if (!parent) break;
+        session = parent;
+        rootSessionID = parent.id;
+      }
+      return { rootSessionID, directory: normalizeDirectory(rawDirectory) };
+    };
+
+    /**
+     * Resolves the caller pane for one session, fresh on every call:
+     * 1. exact — a live `opencode` agent whose reported Agent Session id is the
+     *    session's root id (published by Herdr's opencode TUI integration);
+     * 2. fallback — exactly one live pane whose directory facts equal the
+     *    session project directory.
+     * Zero or several matches fail closed; the caller is never guessed, and a
+     * shared server can attribute several sessions to different panes.
+     */
+    const resolveSessionScope = async (sessionID: string): Promise<SessionScope> => {
+      const attribution = await readSessionAttribution(sessionID);
+      // Pane-agnostic transport: the shared plugin host has no HERDR_* env.
+      const agents = await listLiveAgentRecords({});
+
+      const exact = agents.filter(
+        (agent) =>
+          agent.agent_session?.agent === "opencode" &&
+          agent.agent_session.kind === "id" &&
+          agent.agent_session.source === "herdr:opencode" &&
+          agent.agent_session.value === attribution.rootSessionID,
+      );
+      if (exact.length > 1) {
+        throw new HerdrLinkError("SELF_UNNAMED", "session is reported by more than one live pane");
+      }
+      const attributed = exact[0];
+      if (attributed) {
+        return { scope: { pane: attributed.pane_id }, directory: attribution.directory };
+      }
+
+      const byDirectory = agents.filter((agent) =>
+        paneDirectories(agent).includes(attribution.directory),
+      );
+      const single = byDirectory.length === 1 ? byDirectory[0] : undefined;
+      if (!single) {
         throw new HerdrLinkError(
           "SELF_UNNAMED",
-          "session project directory does not uniquely identify the calling pane",
+          "session does not attribute to exactly one live Herdr pane",
         );
       }
-      return directory;
+      return { scope: { pane: single.pane_id }, directory: attribution.directory };
     };
 
     await ctx.tool.transform((editor) => {
@@ -146,26 +185,39 @@ export const herdrLinkV2Plugin: OpenCode2Plugin = {
           'Then pass action "start" with name and either config_agent or complete kind + args (with to co-locate with a live agent, cwd for a new-tab working directory), ' +
           'action "peers" to list live agents, action "send" with to + message, or action "close" with agent as a standalone later step. Closing never sends a message.',
         input: INPUT_SCHEMA,
+        // Listed directly for the model. Plugin tools default to the Code Mode
+        // catalog only, which the model cannot reach before it knows the name.
+        options: { codemode: false },
         async execute(rawInput, context) {
           const input = rawInput as GatewayInput;
           activatedSessions.add(context.sessionID);
 
           if (input.action === undefined) {
-            return jsonResult({ status: "active", capabilities: ["start", "peers", "send", "close"] });
+            try {
+              await resolveSessionScope(context.sessionID);
+              return jsonResult({ status: "active", capabilities: ["start", "peers", "send", "close"] });
+            } catch (error) {
+              failWith(error, "NOT_IN_HERDR");
+            }
           }
           if (input.action === "start") {
             const startInput = Object.fromEntries(Object.entries(input).filter(([key]) => key !== "action"));
             try {
-              const contextDirectory = await resolveSessionDirectory(context.sessionID);
-              return jsonResult(await startAgent(startInput as unknown as StartAgentInput, { contextDirectory }));
+              const { scope, directory } = await resolveSessionScope(context.sessionID);
+              return jsonResult(
+                await startAgent(startInput as unknown as StartAgentInput, {
+                  contextDirectory: directory,
+                  scope,
+                }),
+              );
             } catch (error) {
               failWith(error, "START_FAILED");
             }
           }
           if (input.action === "peers") {
             try {
-              await resolveSessionDirectory(context.sessionID);
-              return jsonResult(await listPeers());
+              const { scope } = await resolveSessionScope(context.sessionID);
+              return jsonResult(await listPeers(scope));
             } catch (error) {
               failWith(error, "NOT_IN_HERDR");
             }
@@ -178,8 +230,8 @@ export const herdrLinkV2Plugin: OpenCode2Plugin = {
               failWith(new HerdrLinkError("SEND_FAILED", '"message" must be a non-empty string'), "SEND_FAILED");
             }
             try {
-              await resolveSessionDirectory(context.sessionID);
-              const envelope = await sendMessage(input.to, input.message);
+              const { scope } = await resolveSessionScope(context.sessionID);
+              const envelope = await sendMessage(input.to, input.message, scope);
               return jsonResult({ status: "sent", id: envelope.id, to: envelope.to });
             } catch (error) {
               failWith(error, "SEND_FAILED");
@@ -190,8 +242,8 @@ export const herdrLinkV2Plugin: OpenCode2Plugin = {
               failWith(new HerdrLinkError("CLOSE_FAILED", '"agent" must be a non-empty string'), "CLOSE_FAILED");
             }
             try {
-              await resolveSessionDirectory(context.sessionID);
-              return jsonResult(await closeAgentPane(input.agent));
+              const { scope } = await resolveSessionScope(context.sessionID);
+              return jsonResult(await closeAgentPane(input.agent, scope));
             } catch (error) {
               failWith(error, "CLOSE_FAILED");
             }

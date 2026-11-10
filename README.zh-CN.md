@@ -30,7 +30,7 @@ Herdr Link 把这一步彻底去掉。Adapter 通过一个惰性 gateway 暴露 
 
 一句话总结：
 
-- **更少消耗。** 无需阅读、无需推导。dormant 态下模型只看到一个极小的 `herdr_link` gateway——无契约、无 schema；激活后获得紧凑的契约面，而不是一本手册。
+- **更少消耗。** 无需阅读、无需推导。dormant 态下模型只看到一个极小的 `herdr_link` gateway——没有契约文本，只有覆盖 activation 与四个 action 的最小 schema；激活后获得紧凑的契约面，而不是一本手册。
 - **更快控制。** 启动 Agent、发现对端、发送协议化消息或关闭 pane 都是一次直接的工具调用——中间没有任何多步 CLI 编排。
 - **无感接入（零推理）。** 用户显式提出 Herdr 需求、或收到 inbound `herdr-link/1` 消息时自动激活；完成通过普通的 `herdr_link_send`：将指定结果发给 `from`；未指定结果时成功后精确发送 `done`；失败/阻塞时发送简短说明；只有明确要求不回复时才不发送。`done` 只是普通消息，不是 ACK、任务状态或投递回执。
 
@@ -200,7 +200,7 @@ WSL 安装只作用于 WSL 自己的配置目录；Windows 原生 OpenCode 属�
 
 OpenCode 没有按 session 启停工具的 API，因此 Adapter 采用**single-gateway dispatcher** 呈现：`{}` 激活，之后 `{"action":"start"|"peers"|"send"|"close", ...}` 分发到同一控制层。`start` 使用 `name + config_agent` 或完整的 `name + kind + args`，可选 `with` / `cwd` 控制 placement；两种模式不合并。契约只注入已激活 session 的 system prompt（按 `sessionID` 记忆的内存态；server 重启回到 dormant）。
 
-V2 使用 `ctx.tool.transform` 注册 `herdr_link`，并通过 `ctx.session.hook("context")` 只向已激活会话注入通信契约；每次工具调用通过 `ctx.session.get({sessionID})` 解析发起会话的项目目录，且只有当该目录在调用者 workspace 内唯一对应一个 live pane 时才继续，否则 fail closed。V1 入口保留，互不覆盖。
+V2 使用 `ctx.tool.transform` 注册 `herdr_link`，并以 `options: { codemode: false }` 直接列入模型工具清单（插件工具默认只进 Code Mode catalog，模型不知道工具名就无法发现它）。注册不依赖进程注入的 `HERDR_*`：OpenCode 的 server 插件运行在服务多个 pane 的共享后台服务里，本就没有 pane 身份。每次调用把 session 归属到恰好一个 live pane：先匹配 Herdr 的 OpenCode 集成为该 pane 上报的 agent session id（子会话沿 `parentID` 回到上报的根会话），再退到唯一的会话项目目录；零个或多种匹配即 fail closed（`SELF_UNNAMED`），Herdr CLI 不可用仍是 `NOT_IN_HERDR`。契约只通过 `ctx.session.hook("context")` 注入已激活会话。V1 入口保留，互不覆盖。
 
 ### Claude Code / Codex / AGY（共享 stdio MCP server）
 
@@ -216,7 +216,7 @@ MCP 同样是惰性呈现：非 Herdr 环境 `tools/list` 返回空集；Herdr m
 
 ## 环境要求
 
-运行进程必须由 Herdr 在 managed pane 中启动：
+in-pane 宿主（Pi、Claude Code、Codex、AGY、OpenCode V1）必须由 Herdr 在 managed pane 中启动。OpenCode V2 不需要这些变量：它把每个 session 归属到自己的 pane，binary 缺省时按 `PATH` 解析 `herdr`：
 
 | 变量 | 用途 |
 |---|---|
@@ -224,9 +224,9 @@ MCP 同样是惰性呈现：非 Herdr 环境 `tools/list` 返回空集；Herdr m
 | `HERDR_BIN_PATH` | 当前 Herdr binary 路径；失效时返回 `NOT_IN_HERDR` |
 | `HERDR_PANE_ID` | caller pane，用于实时解析 self identity 与权威 workspace |
 
-- 非 Herdr managed pane 中不提供任何 Herdr 工具：Pi 扩展只注册 wait guard，OpenCode 不注册工具，MCP 返回空工具集。Pi 仍可能显示已配置的 MCP server 元数据；
-- Herdr 环境 dormant 态下，模型侧只有 `herdr_link` gateway 可用（Codemode Host 通过 `searchTools()` 发现）；
-- **Self identity bootstrap**（PROTOCOL.md §6.3）：用户手动启动、已被 Herdr 识别但尚无合法 Agent Name 的 agent，会被自动赋一个生成的 `hl-*` 名字（Adapter 启动时执行一次 `ensureSelfName()`，通信路径内另有 fallback）。已有名字绝不改写、不持久化；bootstrap 失败时 Link 以 `SELF_UNNAMED` 报错；
+- 非 Herdr managed pane 中没有任何 Herdr 能力可用：Pi 扩展只注册 wait guard，MCP 返回空工具集，OpenCode V2 仍列出 gateway 但每次调用 fail closed（`SELF_UNNAMED`）。Pi 仍可能显示已配置的 MCP server 元数据；
+- Herdr 环境 dormant 态下，模型侧只有 `herdr_link` gateway——不注入 Contract 文本；OpenCode V2 直接在工具清单中列出它，Codemode Host 通过 `searchTools()` 发现；
+- **Self identity bootstrap**（PROTOCOL.md §6.3）：用户手动启动、已被 Herdr 识别但尚无合法 Agent Name 的 agent，会被自动赋一个生成的 `hl-*` 名字（in-pane 宿主在 Adapter 启动时执行一次 `ensureSelfName()`；OpenCode V2 按归属 pane 在每次通信路径内兜底）。已有名字绝不改写、不持久化；bootstrap 失败时 Link 以 `SELF_UNNAMED` 报错；
 - 运行期失败通过 Link error 返回（`NOT_IN_HERDR` / `SELF_UNNAMED` / `PEER_NOT_FOUND` / `SEND_FAILED` / `CLOSE_FAILED` / `START_CONFIG_NOT_FOUND` / `START_AGENT_NOT_FOUND` / `START_CONFIG_INVALID` / `START_INPUT_INVALID` / `START_FAILED`）。
 
 ## 错误模型
@@ -268,7 +268,7 @@ src/protocol.ts              协议核心：类型、envelope/wrapper 构建、�
 src/herdr.ts                 Herdr CLI 控制层：configured/explicit Agent start、JSON 配置解析、cursor、live identity/workspace 解析
 src/pi-wait-guard.ts          Pi 扩展：极简 Bash wait guard（不注册工具、不注入提示词）
 src/opencode.ts              OpenCode Runtime Adapter：single-gateway dispatcher + 按 sessionID 契约注入
-src/opencode-v2.ts           OpenCode 2 Runtime Adapter：ctx.tool.transform gateway、按 session 注入契约、会话级项目目录
+src/opencode-v2.ts           OpenCode 2 Runtime Adapter：直接列出的 gateway、按 session 注入契约、按调用归属 pane
 src/mcp.ts                   共享 stdio MCP server：JSON-RPC、惰性工具列表、gateway dispatch
 docs/mcp-wiring.md           Pi / Claude Code / Codex / AGY 注册与 Tier-0 hint 接线指南
 dist/*.js                    预构建 bundle（OpenCode V1/V2 插件、MCP server bin）

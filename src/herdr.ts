@@ -48,6 +48,46 @@ export function setHerdrRunnerForTests(runner: HerdrRunner | undefined): void {
   herdrRunner = runner ?? defaultHerdrRunner;
 }
 
+/**
+ * Explicit Herdr call scope. Session-attributed adapters (OpenCode V2) resolve
+ * the caller pane per session and pass it here; in-pane adapters omit it and
+ * keep the injected HERDR_* environment as their authority.
+ */
+export interface HerdrScope {
+  /** Caller pane id; omit only for calls that need no caller identity. */
+  readonly pane?: string;
+  /** Herdr CLI binary; defaults to HERDR_BIN_PATH, then `herdr` on PATH. */
+  readonly binary?: string;
+}
+
+/** Resolved CLI binary: explicit scope, then HERDR_BIN_PATH, then PATH lookup.
+ * A shared plugin host (OpenCode server) has no HERDR_BIN_PATH, while the
+ * documented `herdr` CLI still resolves its own socket (measured). */
+function binaryFor(scope: HerdrScope | undefined): string {
+  const explicit = scope?.binary;
+  if (explicit) return explicit;
+  const fromEnv = process.env.HERDR_BIN_PATH;
+  if (fromEnv) return fromEnv;
+  return process.platform === "win32" ? "herdr.exe" : "herdr";
+}
+
+/** Caller pane: explicit scope first, then the pane-injected HERDR_PANE_ID. */
+function paneFor(scope: HerdrScope | undefined): string {
+  const explicit = scope?.pane;
+  if (explicit) return explicit;
+  // Ambient callers keep the injected-environment authority and therefore its
+  // classification: a lost environment is NOT_IN_HERDR, not an unnamed caller.
+  if (scope === undefined) assertHerdrEnvironment();
+  const pane = process.env.HERDR_PANE_ID;
+  if (!pane) throw selfUnnamed("HERDR_PANE_ID is missing");
+  return pane;
+}
+
+/**
+ * Ambient in-pane gate (PROTOCOL.md §6.1, in-pane grade). Only callers without
+ * an explicit scope require the injected HERDR_* environment; a
+ * session-attributed adapter proves Herdriness by resolving its own pane.
+ */
 export function assertHerdrEnvironment(): void {
   if (process.env.HERDR_ENV !== "1") {
     throw new HerdrLinkError("NOT_IN_HERDR", "HERDR_ENV must be 1");
@@ -90,10 +130,14 @@ class HerdrCliError extends Error {
   }
 }
 
-async function runFor(args: string[], failureCode: LinkErrorCode): Promise<unknown> {
-  assertHerdrEnvironment();
+async function runFor(
+  args: string[],
+  failureCode: LinkErrorCode,
+  scope?: HerdrScope,
+): Promise<unknown> {
+  if (scope === undefined) assertHerdrEnvironment();
   try {
-    return await runHerdr(args);
+    return await runHerdr(args, scope);
   } catch (error) {
     if (error instanceof HerdrCliError) throw operationError(error, failureCode);
     // Already-classified Link errors, including NOT_IN_HERDR, pass through
@@ -334,9 +378,17 @@ async function withStartCursorLock<T>(key: string, operation: () => Promise<T>):
   }
 }
 
-async function runStart(name: string, pane: string, variant: ValidatedStartVariant): Promise<void> {
+async function runStart(
+  name: string,
+  pane: string,
+  variant: ValidatedStartVariant,
+  scope?: HerdrScope,
+): Promise<void> {
   try {
-    await runHerdr(["agent", "start", name, "--kind", variant.kind, "--pane", pane, "--", ...variant.args]);
+    await runHerdr(
+      ["agent", "start", name, "--kind", variant.kind, "--pane", pane, "--", ...variant.args],
+      scope,
+    );
   } catch (error) {
     // NOT_IN_HERDR is an environment/transport classification; all other
     // Herdr start rejections belong to the start operation. This also
@@ -353,6 +405,8 @@ export interface StartAgentOptions {
    * relative model `cwd`. Never used as the launch cwd of a `with` placement.
    */
   contextDirectory?: string;
+  /** Caller pane scope; omitted for in-pane adapters that rely on HERDR_*. */
+  scope?: HerdrScope;
 }
 
 type ResolvedPlacement =
@@ -409,18 +463,18 @@ function resolveLaunchCwd(contextDirectory: string, inputCwd: string | undefined
 }
 
 /** Best-effort tab close; rollback failures never replace the primary error. */
-async function bestEffortCloseTab(tabId: string): Promise<void> {
+async function bestEffortCloseTab(tabId: string, scope?: HerdrScope): Promise<void> {
   try {
-    await runFor(["tab", "close", tabId], "START_FAILED");
+    await runFor(["tab", "close", tabId], "START_FAILED", scope);
   } catch {
     // Preserve the primary start failure classification.
   }
 }
 
 /** Best-effort pane close; rollback failures never replace the primary error. */
-async function bestEffortClosePane(paneId: string): Promise<void> {
+async function bestEffortClosePane(paneId: string, scope?: HerdrScope): Promise<void> {
   try {
-    await runFor(["pane", "close", paneId], "START_FAILED");
+    await runFor(["pane", "close", paneId], "START_FAILED", scope);
   } catch {
     // Preserve the primary start failure classification.
   }
@@ -436,8 +490,9 @@ async function allocateNewTab(
   contextDirectory: string,
   inputCwd: string | undefined,
   label: string | undefined,
+  scope?: HerdrScope,
 ): Promise<PlacementAllocation> {
-  const self = await getSelfContext();
+  const self = await getSelfContext(scope);
   const launchCwd = resolveLaunchCwd(contextDirectory, inputCwd);
   const created = await runFor(
     [
@@ -448,22 +503,27 @@ async function allocateNewTab(
       "--no-focus",
     ],
     "START_FAILED",
+    scope,
   );
   const createdTabId = parseTabCreateResult(created);
   if (createdTabId === undefined) throw startFailure("created tab reported no tab id");
   try {
-    const panes = await runFor(["pane", "list", "--workspace", self.workspace_id], "START_FAILED");
+    const panes = await runFor(
+      ["pane", "list", "--workspace", self.workspace_id],
+      "START_FAILED",
+      scope,
+    );
     const rootPanes = filterPanesByTab(panes, createdTabId);
     if (rootPanes.length !== 1 || rootPanes[0] === undefined) {
       throw startFailure("created tab must contain exactly one root pane");
     }
     return {
       paneId: rootPanes[0],
-      rollback: () => bestEffortCloseTab(createdTabId),
+      rollback: () => bestEffortCloseTab(createdTabId, scope),
     };
   } catch (error) {
     // The tab was allocated but not yet exposed: close the exact created tab.
-    await bestEffortCloseTab(createdTabId);
+    await bestEffortCloseTab(createdTabId, scope);
     throw error;
   }
 }
@@ -473,11 +533,14 @@ async function allocateNewTab(
  * the anchor pane's cwd, and split that pane so the new Agent inherits the
  * anchor's live cwd. Raw pane ids stay inside this function.
  */
-async function allocateWith(withName: string): Promise<PlacementAllocation> {
-  const self = await getSelfContext();
-  const anchor = await getAgentContext(withName);
+async function allocateWith(
+  withName: string,
+  scope?: HerdrScope,
+): Promise<PlacementAllocation> {
+  const self = await getSelfContext(scope);
+  const anchor = await getAgentContext(withName, scope);
   assertSameWorkspace(self, anchor);
-  const anchorPane = await getPaneCwd(anchor.pane_id);
+  const anchorPane = await getPaneCwd(anchor.pane_id, scope);
   if (anchorPane.workspace_id === "" || anchorPane.workspace_id !== self.workspace_id) {
     throw new HerdrLinkError("PEER_NOT_FOUND", AGENT_ERROR_DETAILS.PEER_NOT_FOUND);
   }
@@ -492,18 +555,22 @@ async function allocateWith(withName: string): Promise<PlacementAllocation> {
       "--no-focus",
     ],
     "START_FAILED",
+    scope,
   );
   const newPaneId = parsePaneSplitResult(split);
   if (newPaneId === undefined) throw startFailure("pane split returned no created pane id");
   return {
     paneId: newPaneId,
-    rollback: () => bestEffortClosePane(newPaneId),
+    rollback: () => bestEffortClosePane(newPaneId, scope),
   };
 }
 
 /** Starts an Agent with Link-managed placement: allocation, mech start, failed-start rollback. */
-export async function startAgent(input: StartAgentInput, options: StartAgentOptions = {}): Promise<StartAgentReceipt> {
-  assertHerdrEnvironment();
+export async function startAgent(
+  input: StartAgentInput,
+  options: StartAgentOptions = {},
+): Promise<StartAgentReceipt> {
+  const scope = options.scope;
   const validated = validateStartInput(input);
   const contextDirectory =
     typeof options.contextDirectory === "string" && options.contextDirectory.trim() !== ""
@@ -514,10 +581,10 @@ export async function startAgent(input: StartAgentInput, options: StartAgentOpti
     const placement = resolvePlacement(validated, undefined);
     const allocation =
       placement.kind === "new-tab"
-        ? await allocateNewTab(contextDirectory, validated.cwd, placement.label)
-        : await allocateWith(placement.withName);
+        ? await allocateNewTab(contextDirectory, validated.cwd, placement.label, scope)
+        : await allocateWith(placement.withName, scope);
     try {
-      await runStart(validated.name, allocation.paneId, validated.variant);
+      await runStart(validated.name, allocation.paneId, validated.variant, scope);
     } catch (error) {
       await allocation.rollback().catch(() => {});
       throw error;
@@ -540,10 +607,10 @@ export async function startAgent(input: StartAgentInput, options: StartAgentOpti
     const variant = configured.variants[variantIndex]!;
     const allocation =
       placement.kind === "new-tab"
-        ? await allocateNewTab(contextDirectory, validated.cwd, placement.label)
-        : await allocateWith(placement.withName);
+        ? await allocateNewTab(contextDirectory, validated.cwd, placement.label, scope)
+        : await allocateWith(placement.withName, scope);
     try {
-      await runStart(validated.name, allocation.paneId, variant);
+      await runStart(validated.name, allocation.paneId, variant, scope);
       if (configured.variants.length > 1) {
         startCursors.set(cursorKey, (variantIndex + 1) % configured.variants.length);
       }
@@ -588,9 +655,9 @@ function classifyCliError(error: unknown): HerdrLinkError | HerdrCliError | unde
   return undefined;
 }
 
-export async function runHerdr(args: string[]): Promise<unknown> {
-  assertHerdrEnvironment();
-  const binary = process.env.HERDR_BIN_PATH;
+export async function runHerdr(args: string[], scope?: HerdrScope): Promise<unknown> {
+  if (scope === undefined) assertHerdrEnvironment();
+  const binary = binaryFor(scope);
 
   try {
     const output = await herdrRunner(binary as string, args);
@@ -717,8 +784,8 @@ function parsePaneInfoResult(value: unknown): PaneInfoRecord {
 }
 
 /** Fresh `pane get` for an anchor pane: authoritative cwd/workspace facts. */
-async function getPaneCwd(paneId: string): Promise<PaneInfoRecord> {
-  const response = await runFor(["pane", "get", paneId], "START_FAILED");
+async function getPaneCwd(paneId: string, scope?: HerdrScope): Promise<PaneInfoRecord> {
+  const response = await runFor(["pane", "get", paneId], "START_FAILED", scope);
   return parsePaneInfoResult(response);
 }
 
@@ -808,10 +875,10 @@ const SELF_PROBE_DELAY_MS = 100;
 
 const sleepMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function fetchSelfRecord(pane: string): Promise<unknown> {
+async function fetchSelfRecord(pane: string, scope?: HerdrScope): Promise<unknown> {
   for (let attempt = 1; ; attempt += 1) {
     try {
-      return await runFor(["agent", "get", pane], "SELF_UNNAMED");
+      return await runFor(["agent", "get", pane], "SELF_UNNAMED", scope);
     } catch (error) {
       // The caller pane is not (yet) a named agent target; keep self-resolution
       // failures in the SELF_UNNAMED vocabulary. The short bounded readiness
@@ -851,33 +918,43 @@ async function fetchSelfRecord(pane: string): Promise<unknown> {
  *   guard clears on settle: nothing is cached or persisted between calls,
  *   and Herdr remains the lifecycle authority.
  */
-let bootstrapInFlight: Promise<string> | undefined;
+const bootstrapsInFlight = new Map<string, Promise<string>>();
 
-export function ensureSelfName(): Promise<string> {
-  bootstrapInFlight ??= ensureSelfNameFlow().finally(() => {
-    bootstrapInFlight = undefined;
-  });
-  return bootstrapInFlight;
-}
-
-/** @internal Test seam only: clears the in-flight bootstrap guard so
- * sequential subtests start from a clean slate. Production never needs this —
- * the guard clears itself on settle. */
-export function resetSelfBootstrapForTests(): void {
-  bootstrapInFlight = undefined;
-}
-
-async function ensureSelfNameFlow(): Promise<string> {
-  assertHerdrEnvironment();
-  const pane = process.env.HERDR_PANE_ID;
-  if (!pane) {
-    throw selfUnnamed("HERDR_PANE_ID is missing");
+export function ensureSelfName(scope?: HerdrScope): Promise<string> {
+  let pane: string;
+  try {
+    pane = paneFor(scope);
+  } catch (error) {
+    // A missing caller pane must stay a rejected promise: adapters call this
+    // fire-and-forget from module initialization and attach a catch handler.
+    return Promise.reject(error);
   }
-  return establishSelfName(pane, readLiveRecord(await fetchSelfRecord(pane)));
+  const pending = bootstrapsInFlight.get(pane);
+  if (pending) return pending;
+  const started = ensureSelfNameFlow(pane, scope).finally(() => {
+    bootstrapsInFlight.delete(pane);
+  });
+  bootstrapsInFlight.set(pane, started);
+  return started;
+}
+
+/** @internal Test seam only: clears the in-flight bootstrap guards so
+ * sequential subtests start from a clean slate. Production never needs this —
+ * a guard clears itself on settle. */
+export function resetSelfBootstrapForTests(): void {
+  bootstrapsInFlight.clear();
+}
+
+async function ensureSelfNameFlow(pane: string, scope?: HerdrScope): Promise<string> {
+  return establishSelfName(pane, readLiveRecord(await fetchSelfRecord(pane, scope)), scope);
 }
 
 /** Core §6.3 sequence for an already-fetched live record of `pane`. */
-async function establishSelfName(pane: string, record: LiveRecordFields): Promise<string> {
+async function establishSelfName(
+  pane: string,
+  record: LiveRecordFields,
+  scope?: HerdrScope,
+): Promise<string> {
   const existing = stableName(record);
   if (existing) return existing;
   if (record.live === false) {
@@ -887,7 +964,7 @@ async function establishSelfName(pane: string, record: LiveRecordFields): Promis
 
   for (let attempt = 0; attempt < MAX_GENERATED_NAME_ATTEMPTS; attempt += 1) {
     try {
-      await runHerdr(["agent", "rename", pane, generateAgentName()]);
+      await runHerdr(["agent", "rename", pane, generateAgentName()], scope);
     } catch (error) {
       if (error instanceof HerdrCliError && error.cliCode === "agent_name_taken") {
         continue; // collision: regenerate within the bounded budget
@@ -898,7 +975,7 @@ async function establishSelfName(pane: string, record: LiveRecordFields): Promis
       throw selfUnnamed();
     }
     // Confirm against a fresh authoritative read; never trust the rename echo.
-    const confirmed = stableName(readLiveRecord(await fetchSelfRecord(pane)));
+    const confirmed = stableName(readLiveRecord(await fetchSelfRecord(pane, scope)));
     if (confirmed) return confirmed;
     throw selfUnnamed();
   }
@@ -907,28 +984,24 @@ async function establishSelfName(pane: string, record: LiveRecordFields): Promis
 }
 
 /**
- * Resolves the caller's own live context via `HERDR_PANE_ID -> agent get`.
- * Fresh on every call: name/workspace_id/pane_id/agent_status come from the
- * current live record, never from cache or ambient environment. A live but
- * unnamed occupant triggers the §6.3 self-bootstrap fallback, providing a
+ * Resolves the caller's own live context via `pane -> agent get`. The pane is
+ * the explicit scope (session-attributed adapters) or `HERDR_PANE_ID` (in-pane
+ * adapters). Fresh on every call: name/workspace_id/pane_id/agent_status come
+ * from the current live record, never from cache or ambient environment. A live
+ * but unnamed occupant triggers the §6.3 self-bootstrap fallback, providing a
  * fresh resolution when the adapter's init-time bootstrap did not establish
  * identity; context is then rebuilt from a fresh authoritative read.
  */
-export async function getSelfContext(): Promise<AgentContext> {
-  assertHerdrEnvironment();
-  const pane = process.env.HERDR_PANE_ID;
-  if (!pane) {
-    throw selfUnnamed("HERDR_PANE_ID is missing");
-  }
-
-  let response = await fetchSelfRecord(pane);
+export async function getSelfContext(scope?: HerdrScope): Promise<AgentContext> {
+  const pane = paneFor(scope);
+  let response = await fetchSelfRecord(pane, scope);
   let record = readLiveRecord(response);
   if (!stableName(record) && record.live !== false) {
     // Route through the guarded entry: a concurrent startup bootstrap is
     // awaited, never duplicated (single rename per moment); state is then
     // re-read fresh below after it settles.
-    await ensureSelfName();
-    response = await fetchSelfRecord(pane);
+    await ensureSelfName(scope);
+    response = await fetchSelfRecord(pane, scope);
     record = readLiveRecord(response);
   }
 
@@ -945,21 +1018,20 @@ export async function getSelfContext(): Promise<AgentContext> {
 }
 
 /** Compat wrapper returning only the live self name; new callers should use {@link getSelfContext}. */
-export async function getSelf(): Promise<string> {
-  return (await getSelfContext()).name;
+export async function getSelf(scope?: HerdrScope): Promise<string> {
+  return (await getSelfContext(scope)).name;
 }
 
 /**
  * Resolves a target agent's live context by name, fresh on every call.
  * Invalid, nonexistent, or unnamed targets are PEER_NOT_FOUND.
  */
-export async function getAgentContext(name: string): Promise<AgentContext> {
-  assertHerdrEnvironment();
+export async function getAgentContext(name: string, scope?: HerdrScope): Promise<AgentContext> {
   if (!isValidAgentName(name)) {
     throw new HerdrLinkError("PEER_NOT_FOUND", `target agent name "${name}" is invalid`);
   }
 
-  const response = await runFor(["agent", "get", name], "PEER_NOT_FOUND");
+  const response = await runFor(["agent", "get", name], "PEER_NOT_FOUND", scope);
   const record = readLiveRecord(response);
   if (record.live === false || !record.name || record.name !== name) {
     throw new HerdrLinkError("PEER_NOT_FOUND", `target agent "${name}" has no valid live record`);
@@ -994,9 +1066,9 @@ function assertSameWorkspace(self: AgentContext, target: AgentContext): void {
  * workspace equals the caller's live workspace are listed; self excluded;
  * no topology ids exposed. Generated fresh on every call.
  */
-export async function listPeers(): Promise<PeerDirectory> {
-  const self = await getSelfContext();
-  const response = await runFor(["agent", "list"], "NOT_IN_HERDR");
+export async function listPeers(scope?: HerdrScope): Promise<PeerDirectory> {
+  const self = await getSelfContext(scope);
+  const response = await runFor(["agent", "list"], "NOT_IN_HERDR", scope);
 
   const peers: PeerInfo[] = [];
   const seen = new Set<string>();
@@ -1013,13 +1085,70 @@ export async function listPeers(): Promise<PeerDirectory> {
   return { self: { name: self.name, state: self.agent_status }, peers };
 }
 
+/** Live agent record including the agent-session reference Herdr reports per
+ * pane. Pane-agnostic read: session-attributed adapters use it to prove which
+ * live pane hosts a given runtime session. Never cached. */
+export interface LiveAgentRecord {
+  name?: string;
+  pane_id: string;
+  workspace_id: string;
+  agent_session?: {
+    agent: string;
+    kind: string;
+    source: string;
+    value: string;
+  };
+  cwd?: string;
+  foreground_cwd?: string;
+}
+
+/** Server-wide `agent list` read; needs no caller identity. */
+export async function listLiveAgentRecords(scope?: HerdrScope): Promise<LiveAgentRecord[]> {
+  const response = await runFor(["agent", "list"], "NOT_IN_HERDR", scope);
+  const records: LiveAgentRecord[] = [];
+  for (const entry of agentList(response)) {
+    const agent = agentRecord(entry);
+    if (!agent) continue;
+    const paneId = nonEmptyString(agent.pane_id);
+    if (paneId === undefined) continue;
+    const session = asRecord(agent.agent_session);
+    const value = nonEmptyString(session?.value);
+    const source = nonEmptyString(session?.source);
+    const sessionAgent = nonEmptyString(session?.agent);
+    const kind = nonEmptyString(session?.kind);
+    records.push({
+      name: validAgentNameValue(agent.name),
+      pane_id: paneId,
+      workspace_id: nonEmptyString(agent.workspace_id) ?? "",
+      agent_session:
+        session !== undefined &&
+        value !== undefined &&
+        source !== undefined &&
+        sessionAgent !== undefined &&
+        kind !== undefined
+          ? { agent: sessionAgent, kind, source, value }
+          : undefined,
+      cwd: nonEmptyString(agent.cwd),
+      foreground_cwd: nonEmptyString(agent.foreground_cwd),
+    });
+  }
+  return records;
+}
+
 /**
  * Fresh `pane list --workspace <id>` for identity cross-checks: verifies that a
  * session's project directory belongs to exactly one pane — the caller's own —
  * and fails closed when attribution is ambiguous. Never cached.
  */
-export async function listWorkspacePanes(workspaceId: string): Promise<WorkspacePane[]> {
-  const response = await runFor(["pane", "list", "--workspace", workspaceId], "NOT_IN_HERDR");
+export async function listWorkspacePanes(
+  workspaceId: string,
+  scope?: HerdrScope,
+): Promise<WorkspacePane[]> {
+  const response = await runFor(
+    ["pane", "list", "--workspace", workspaceId],
+    "NOT_IN_HERDR",
+    scope,
+  );
   return parsePaneListResult(response);
 }
 
@@ -1033,9 +1162,10 @@ export async function listWorkspacePanes(workspaceId: string): Promise<Workspace
 export async function sendMessage(
   to: string,
   message: string,
+  scope?: HerdrScope,
 ): Promise<{ status: "sent"; id: string; to: string }> {
-  const self = await getSelfContext();
-  const target = await getAgentContext(to);
+  const self = await getSelfContext(scope);
+  const target = await getAgentContext(to, scope);
   assertSameWorkspace(self, target);
 
   const envelope: HerdrLinkEnvelope = buildEnvelope({
@@ -1044,7 +1174,11 @@ export async function sendMessage(
     message,
   });
 
-  await runFor(["agent", "prompt", target.name, buildInboundWrapper(envelope)], "SEND_FAILED");
+  await runFor(
+    ["agent", "prompt", target.name, buildInboundWrapper(envelope)],
+    "SEND_FAILED",
+    scope,
+  );
   return { status: "sent", id: envelope.id, to: target.name };
 }
 
@@ -1054,13 +1188,9 @@ export async function sendMessage(
  * the caller occupant itself to have a stable Agent Name; it still needs a
  * live workspace record so the same-workspace guard can fail closed.
  */
-async function getSelfWorkspaceId(): Promise<string> {
-  assertHerdrEnvironment();
-  const pane = process.env.HERDR_PANE_ID;
-  if (!pane) {
-    throw new HerdrLinkError("PEER_NOT_FOUND", AGENT_ERROR_DETAILS.PEER_NOT_FOUND);
-  }
-  const response = await runFor(["agent", "get", pane], "NOT_IN_HERDR");
+async function getSelfWorkspaceId(scope?: HerdrScope): Promise<string> {
+  const pane = paneFor(scope);
+  const response = await runFor(["agent", "get", pane], "NOT_IN_HERDR", scope);
   const record = readLiveRecord(response);
   if (record.live === false || !record.workspace_id) {
     throw new HerdrLinkError("PEER_NOT_FOUND", AGENT_ERROR_DETAILS.PEER_NOT_FOUND);
@@ -1074,14 +1204,16 @@ async function getSelfWorkspaceId(): Promise<string> {
  * authoritative workspace and need not itself be named. No caching, focused-
  * pane fallback, state checks, or retry is allowed.
  */
-export async function closeAgentPane(agentName: string): Promise<{ status: "closed"; agent: string }> {
-  assertHerdrEnvironment();
+export async function closeAgentPane(
+  agentName: string,
+  scope?: HerdrScope,
+): Promise<{ status: "closed"; agent: string }> {
   if (!isValidAgentName(agentName)) {
     throw new HerdrLinkError("PEER_NOT_FOUND", `target agent name "${agentName}" is invalid`);
   }
 
-  const selfWorkspaceId = await getSelfWorkspaceId();
-  const target = await getAgentContext(agentName);
+  const selfWorkspaceId = await getSelfWorkspaceId(scope);
+  const target = await getAgentContext(agentName, scope);
   if (target.workspace_id === "" || target.workspace_id !== selfWorkspaceId) {
     throw new HerdrLinkError("PEER_NOT_FOUND", AGENT_ERROR_DETAILS.PEER_NOT_FOUND);
   }
@@ -1090,6 +1222,6 @@ export async function closeAgentPane(agentName: string): Promise<{ status: "clos
     throw new HerdrLinkError("PEER_NOT_FOUND", `target agent "${agentName}" has no current pane`);
   }
 
-  await runFor(["pane", "close", target.pane_id], "CLOSE_FAILED");
+  await runFor(["pane", "close", target.pane_id], "CLOSE_FAILED", scope);
   return { status: "closed", agent: target.name };
 }

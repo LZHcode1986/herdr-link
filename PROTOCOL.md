@@ -207,8 +207,11 @@ Adapter 可通过 Extension、Hook、Plugin、MCP Tool 或 Runtime 原生 tool s
 
 ### 6.1 环境门控（Environment Gate）
 
-- 只有 `HERDR_ENV=1`、`HERDR_BIN_PATH` 与 `HERDR_PANE_ID` 均存在时 Adapter 才注册任何工具；否则保持完全 no-op——不注册工具、不注入 Contract（MCP 形态下 `tools/list` 返回空集）。
-- `HERDR_BIN_PATH` 失效（binary 被更新/删除导致 spawn 失败）、CLI transport 失败或响应非法 JSON 属于 Herdr 环境不可用，归类为 `NOT_IN_HERDR`（§7），不得改判为操作级错误码。
+环境门控分两档，Adapter 按其能获得的调用方身份来源选择其一：
+
+- **in-pane 档**（宿主进程本身运行在受管 pane 内）：只有 `HERDR_ENV=1`、`HERDR_BIN_PATH` 与 `HERDR_PANE_ID` 均存在时 Adapter 才注册任何工具；否则保持完全 no-op——不注册工具、不注入 Contract（MCP 形态下 `tools/list` 返回空集）。
+- **session-attributed 档**（Adapter 运行在多个 pane 共享的宿主进程中，例如 OpenCode V2 server 插件）：进程级 `HERDR_*` 不构成调用方身份，因此不以其作为注册前提。gateway 常驻模型可见（Code Mode 一类容器要求模型先知道工具名才能发现工具），归属在**每次调用**时按 Runtime 的 session 身份解析为恰好一个 live pane：先取宿主报告的 agent session id（子会话沿父链回到报告的根会话），其次取唯一的会话项目目录；多于一个或零个匹配即 fail closed（`SELF_UNNAMED`）。该档下 dormant 仍只表示没有 Contract/Tier 1，不表示 gateway 不可见。
+- `HERDR_BIN_PATH` 失效（binary 被更新/删除导致 spawn 失败）、CLI transport 失败或响应非法 JSON 属于 Herdr 环境不可用，归类为 `NOT_IN_HERDR`（§7），不得改判为操作级错误码。session-attributed 档未显式给出 binary 时允许按宿主 PATH 解析 `herdr`。
 
 ### 6.2 Activation 与 Communication Readiness
 
@@ -221,7 +224,7 @@ Adapter 可通过 Extension、Hook、Plugin、MCP Tool 或 Runtime 原生 tool s
 
 ### 6.3 Self Identity Bootstrap（Adapter 内部机制）
 
-- 触发时机：Adapter 进入有效 Herdr 环境后执行一次 `ensureSelfName()`；每条通信路径都通过 `getSelfContext()` 重新解析 self identity 并完成 bootstrap 兜底。当 self 解析暂时报告 occupant 尚未被 Herdr 检测时，初始探测做小预算有界 best-effort 就绪重试；就绪时序是 Adapter 实现细节，不依赖、不耦合 Herdr 内部 detection cadence，也不构成对检测窗口的正确性保证。
+- 触发时机：in-pane 档 Adapter 进入有效 Herdr 环境后执行一次 `ensureSelfName()`；session-attributed 档没有进程级进入点，改为每条通信路径解析出归属 pane 后执行同一条 `ensureSelfName(pane)` 兜底（同 pane 的并发调用共享一次 bootstrap，不同 pane 之间互不复用）。每条通信路径都通过 `getSelfContext()` 重新解析 self identity 并完成 bootstrap 兜底。当 self 解析暂时报告 occupant 尚未被 Herdr 检测时，初始探测做小预算有界 best-effort 就绪重试；就绪时序是 Adapter 实现细节，不依赖、不耦合 Herdr 内部 detection cadence，也不构成对检测窗口的正确性保证。
 - 执行条件：仅当当前 pane occupant 已被 Herdr 识别（live）且没有合法 Agent Name 时，才对其执行一次 `agent rename <self-pane> <generated>`；已有合法名则原样保留，绝不改写。
 - 生成名规则：Link 专属前缀 `hl-` + 随机十六进制后缀，整体满足 Agent Name 规则 `[a-z][a-z0-9_-]{0,31}`。
 - 确认方式：rename 成功后必须重新读取 authoritative live record 确认命名生效；确认失败即收敛为 `SELF_UNNAMED`。

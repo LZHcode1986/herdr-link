@@ -1485,3 +1485,81 @@ test("Herdr control layer", async (t) => {
     });
   });
 });
+
+test("explicit Herdr scope needs no injected HERDR_* environment", async () => {
+  const envKeys = ["HERDR_ENV", "HERDR_BIN_PATH", "HERDR_PANE_ID"] as const;
+  const previous = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+  const calls: Call[] = [];
+  for (const key of envKeys) delete process.env[key];
+  resetSelfBootstrapForTests();
+  setHerdrRunnerForTests(async (file, args) => {
+    calls.push({ file, args: [...args] });
+    return {
+      stdout: JSON.stringify({
+        result: {
+          agent: { name: "self", workspace_id: "ws-1", pane_id: "pane-a", agent_status: "idle" },
+        },
+      }),
+      stderr: "",
+    };
+  });
+
+  try {
+    const self = await getSelfContext({ pane: "pane-a" });
+    assert.equal(self.name, "self");
+    assert.equal(self.workspace_id, "ws-1");
+    // No HERDR_BIN_PATH: the documented `herdr` CLI is resolved from PATH.
+    assert.equal(calls[0]!.file, process.platform === "win32" ? "herdr.exe" : "herdr");
+    assert.deepEqual(calls[0]!.args, ["agent", "get", "pane-a"]);
+  } finally {
+    setHerdrRunnerForTests(undefined);
+    for (const key of envKeys) restoreEnv(key, previous[key]);
+  }
+});
+
+test("self-name bootstrap guards are keyed per pane", async () => {
+  const envKeys = ["HERDR_ENV", "HERDR_BIN_PATH", "HERDR_PANE_ID"] as const;
+  const previous = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+  const renames: string[] = [];
+  const names = new Map<string, string>();
+  for (const key of envKeys) delete process.env[key];
+  resetSelfBootstrapForTests();
+  setHerdrRunnerForTests(async (_file, args) => {
+    if (args[0] === "agent" && args[1] === "get") {
+      // Both panes are live but unnamed, so each needs its own bootstrap.
+      const pane = String(args[2]);
+      return {
+        stdout: JSON.stringify({
+          result: { agent: { name: names.get(pane), workspace_id: "ws-1", pane_id: pane, live: true } },
+        }),
+        stderr: "",
+      };
+    }
+    if (args[0] === "agent" && args[1] === "rename") {
+      renames.push(String(args[2]));
+      names.set(String(args[2]), String(args[3]));
+      return {
+        stdout: JSON.stringify({
+          result: { agent: { name: String(args[3]), workspace_id: "ws-1", pane_id: String(args[2]), live: true } },
+        }),
+        stderr: "",
+      };
+    }
+    throw new Error(`unexpected mock args: ${args.join(" ")}`);
+  });
+
+  try {
+    const [first, second] = await Promise.all([
+      ensureSelfName({ pane: "pane-a" }),
+      ensureSelfName({ pane: "pane-b" }),
+    ]);
+    assert.match(first, /^hl-[0-9a-f]{8}$/);
+    assert.match(second, /^hl-[0-9a-f]{8}$/);
+    assert.notEqual(first, second);
+    assert.deepEqual(renames.sort(), ["pane-a", "pane-b"]);
+  } finally {
+    setHerdrRunnerForTests(undefined);
+    resetSelfBootstrapForTests();
+    for (const key of envKeys) restoreEnv(key, previous[key]);
+  }
+});

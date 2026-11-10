@@ -30,7 +30,7 @@ Herdr Link removes that step entirely. The adapter hands the model four core ope
 
 In short:
 
-- **Fewer tokens.** Nothing to read or figure out. While dormant, the model sees only a tiny `herdr_link` gateway — no contract, no schemas. After activation it gets the compact contract surface, not a manual.
+- **Fewer tokens.** Nothing to read or figure out. While dormant, the model sees only a tiny `herdr_link` gateway — no contract text, only the minimal schema covering activation and the four actions. After activation it gets the compact contract surface, not a manual.
 - **Faster control.** Start an Agent, discover peers, send a protocol-typed message, or close a pane with a direct tool call — no multi-step CLI orchestration in between.
 - **Effortless ("zero-reasoning") integration.** Activation is automatic on explicit user intent or on receiving an inbound `herdr-link/1` message; completion uses ordinary `herdr_link_send`: send requested results to `from`, otherwise send exactly `done` after success, use a concise failure/blocker when blocked, and send nothing only when no reply is explicitly requested. `done` is an ordinary message, not an acknowledgement, task state, or delivery receipt.
 
@@ -211,7 +211,7 @@ To uninstall or roll back, delete `plugins/herdr-link.js`, or restore the timest
 
 OpenCode has no per-session tool toggle API, so the adapter presents a **single-gateway dispatcher**: `{}` activates, then `{"action":"start"|"peers"|"send"|"close", ...}` dispatches to the same control layer. Start accepts `name + config_agent` or complete `name + kind + args`, with optional `with` / `cwd`; the modes do not merge. The contract is injected into the system prompt of activated sessions only (in-memory per `sessionID`; a server restart returns to dormant).
 
-The V2 adapter registers the single `herdr_link` gateway through `ctx.tool.transform`, injects its contract per activated session through `ctx.session.hook("context")`, resolves each session's project directory through `ctx.session.get({ sessionID })`, and fails closed when the session directory cannot be attributed to exactly one live pane in the caller's workspace.
+The V2 adapter registers the single `herdr_link` gateway through `ctx.tool.transform` and lists it directly for the model (`options: { codemode: false }`): plugin tools otherwise live only in the Code Mode catalog, which the model cannot reach before it knows the tool name. Registration does not depend on the injected `HERDR_*` environment — an OpenCode server plugin runs in a shared background service that serves many panes and has no pane identity. Each call attributes its session to exactly one live pane: first through the agent session id Herdr's OpenCode integration reports for that pane (child sessions walk `parentID` back to the reported root session), then through the unique session project directory. Zero or several matches fail closed (`SELF_UNNAMED`); an unusable Herdr CLI stays `NOT_IN_HERDR`. The contract is injected into activated sessions only, through `ctx.session.hook("context")`.
 
 ### Claude Code / Codex / AGY (shared stdio MCP server)
 
@@ -227,7 +227,7 @@ MCP presentation is lazy too: outside Herdr, `tools/list` returns an empty set; 
 
 ## Requirements
 
-The runtime process must be started by Herdr in a managed pane:
+In-pane hosts (Pi, Claude Code, Codex, AGY, OpenCode V1) must be started by Herdr in a managed pane. OpenCode V2 needs none of these: it attributes each session to its pane and falls back to `herdr` on `PATH`:
 
 | Variable | Purpose |
 |---|---|
@@ -235,9 +235,9 @@ The runtime process must be started by Herdr in a managed pane:
 | `HERDR_BIN_PATH` | Current Herdr binary path; invalid → `NOT_IN_HERDR` |
 | `HERDR_PANE_ID` | Caller pane, used to resolve self identity and authoritative workspace |
 
-- Outside a Herdr pane no Herdr tools are available: the Pi extension registers only its wait guard, OpenCode registers nothing, and MCP returns an empty tool list. Pi may still show the configured MCP server metadata.
-- In a Herdr pane while dormant, only the `herdr_link` gateway is available to the model (Codemode hosts discover it with `searchTools()`).
-- **Self identity bootstrap** (PROTOCOL.md §6.3): a manually started agent that is recognized by Herdr but has no valid Agent Name is named automatically with a generated `hl-*` name (`ensureSelfName()` at adapter startup plus a fallback inside every communication path). Existing names are never rewritten, nothing is persisted; if the bootstrap fails the Link errors with `SELF_UNNAMED`.
+- Outside a Herdr pane no Herdr capability is usable: the Pi extension registers only its wait guard, MCP returns an empty tool set, and OpenCode V2 keeps the gateway listed but every call fails closed (`SELF_UNNAMED`). Pi may still show the configured MCP server metadata.
+- In a Herdr pane while dormant, the model sees only the `herdr_link` gateway — no contract text. OpenCode V2 lists it directly in the tool set; Codemode hosts discover it with `searchTools()`.
+- **Self identity bootstrap** (PROTOCOL.md §6.3): a manually started agent that is recognized by Herdr but has no valid Agent Name is named automatically with a generated `hl-*` name (in-pane hosts run `ensureSelfName()` once at adapter startup; OpenCode V2 runs it per attributed pane inside every communication path). Existing names are never rewritten, nothing is persisted; if the bootstrap fails the Link errors with `SELF_UNNAMED`.
 - Runtime failures come back as Link errors (`NOT_IN_HERDR` / `SELF_UNNAMED` / `PEER_NOT_FOUND` / `SEND_FAILED` / `CLOSE_FAILED` / `START_CONFIG_NOT_FOUND` / `START_AGENT_NOT_FOUND` / `START_CONFIG_INVALID` / `START_INPUT_INVALID` / `START_FAILED`).
 
 ## Error model
@@ -279,7 +279,7 @@ src/protocol.ts              protocol core: types, envelope/wrapper builders, er
 src/herdr.ts                 Herdr CLI control layer: configured/explicit Agent start, JSON config parsing, cursor, live identity/workspace resolution
 src/pi-wait-guard.ts          Pi extension: minimal Bash wait guard (no tools, no prompt injection)
 src/opencode.ts              OpenCode adapter: single-gateway dispatcher + per-sessionID contract injection
-src/opencode-v2.ts           OpenCode 2 adapter: ctx.tool.transform gateway, per-session context hook, session-scoped project directory
+src/opencode-v2.ts           OpenCode 2 adapter: directly listed gateway, per-session contract hook, per-call pane attribution
 src/mcp.ts                   shared stdio MCP server: JSON-RPC, lazy tool list, gateway dispatch
 docs/mcp-wiring.md           registration & Tier-0 hint wiring for Pi / Claude Code / Codex / AGY
 dist/*.js                    prebuilt bundles (OpenCode V1/V2 plugin, MCP server bin)

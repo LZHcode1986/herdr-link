@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
+## [0.8.0] - 2026-11-10
+
+### Fixed
+
+- **OpenCode V2 sessions can use Herdr Link again.** The V2 adapter gated every registration on the injected `HERDR_ENV` / `HERDR_BIN_PATH` / `HERDR_PANE_ID`, but an OpenCode server plugin runs in the shared background service (`opencode serve --service`) that serves every pane and carries none of those variables — so the gateway was never registered, inbound `herdr-link/1` deliveries arrived, and outbound replies had to fall back to `herdr agent prompt`. Registration no longer depends on the injected environment.
+- **The gateway now appears in the model's tool list.** Plugin tools default to the Code Mode catalog only (`codemode !== false`), which the model can only reach once it already knows the tool name. The V2 gateway is registered with `options: { codemode: false }`, so it is listed directly.
+- **Session attribution replaces process identity.** Each V2 call resolves its session to exactly one live pane: first through the agent session id that Herdr's OpenCode integration reports for the pane (child sessions walk `parentID` back to the reported root session), then through the unique session project directory. Zero or several matches fail closed (`SELF_UNNAMED`); an unusable Herdr CLI stays `NOT_IN_HERDR`. Nothing is cached, and one shared server can attribute different sessions to different panes.
+
+### Fixed
+
+- **`pi-package` keyword restored.** 0.7.0 removed it together with the old Pi communication extension, which also dropped herdr-link out of the Pi package gallery (`docs/packages.md` makes the keyword the gallery contract, and npm search reads only the latest version). The package still installs as a Pi package, so the keyword belongs back.
+
+### Added
+
+- `HerdrScope` (`{ pane?, binary? }`) on the shared Herdr core: `getSelfContext` / `ensureSelfName` / `getAgentContext` / `listPeers` / `listWorkspacePanes` / `sendMessage` / `closeAgentPane` / `startAgent` accept an explicit caller scope. Omitted scope keeps the injected-environment behavior for in-pane hosts (Pi / Claude Code / Codex / AGY / OpenCode V1), including its `NOT_IN_HERDR` classification.
+- `listLiveAgentRecords()`: server-wide `agent list` read that exposes each live agent's `agent_session` reference without requiring caller identity.
+- The self-name bootstrap guard is keyed per pane, so one shared host can bootstrap several panes concurrently without one flight blocking another.
+- `HerdrScope.binary` falls back to `HERDR_BIN_PATH`, then `herdr` on `PATH` (measured: the CLI resolves its own socket without the injected environment).
+
+### Changed
+
+- `PROTOCOL.md` §6.1 now defines two environment-gate grades — in-pane (unchanged `HERDR_*` gate) and session-attributed (no environment gate; per-call pane attribution, fail closed when ambiguous); §6.3 records the per-pane bootstrap.
+- Version manifests (`package.json`, `package-lock.json`, `herdr-plugin.toml`, `src/mcp.ts`), the MCP bundle and both OpenCode bundles are unified at `0.8.0`.
+
 ## [0.7.0] - 2026-11-04
 
 ### Changed

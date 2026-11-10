@@ -129,6 +129,21 @@ var defaultHerdrRunner = (file, args) => new Promise((resolve2, reject) => {
   });
 });
 var herdrRunner = defaultHerdrRunner;
+function binaryFor(scope) {
+  const explicit = scope?.binary;
+  if (explicit) return explicit;
+  const fromEnv = process.env.HERDR_BIN_PATH;
+  if (fromEnv) return fromEnv;
+  return process.platform === "win32" ? "herdr.exe" : "herdr";
+}
+function paneFor(scope) {
+  const explicit = scope?.pane;
+  if (explicit) return explicit;
+  if (scope === void 0) assertHerdrEnvironment();
+  const pane = process.env.HERDR_PANE_ID;
+  if (!pane) throw selfUnnamed("HERDR_PANE_ID is missing");
+  return pane;
+}
 function assertHerdrEnvironment() {
   if (process.env.HERDR_ENV !== "1") {
     throw new HerdrLinkError("NOT_IN_HERDR", "HERDR_ENV must be 1");
@@ -164,10 +179,10 @@ var HerdrCliError = class extends Error {
     this.cliCode = cliCode;
   }
 };
-async function runFor(args, failureCode) {
-  assertHerdrEnvironment();
+async function runFor(args, failureCode, scope) {
+  if (scope === void 0) assertHerdrEnvironment();
   try {
-    return await runHerdr(args);
+    return await runHerdr(args, scope);
   } catch (error) {
     if (error instanceof HerdrCliError) throw operationError(error, failureCode);
     if (error instanceof HerdrLinkError) throw error;
@@ -355,9 +370,12 @@ async function withStartCursorLock(key, operation) {
     if (startLocks.get(key) === current) startLocks.delete(key);
   }
 }
-async function runStart(name, pane, variant) {
+async function runStart(name, pane, variant, scope) {
   try {
-    await runHerdr(["agent", "start", name, "--kind", variant.kind, "--pane", pane, "--", ...variant.args]);
+    await runHerdr(
+      ["agent", "start", name, "--kind", variant.kind, "--pane", pane, "--", ...variant.args],
+      scope
+    );
   } catch (error) {
     if (error instanceof HerdrLinkError && error.code === "NOT_IN_HERDR") throw error;
     throw operationError(error, "START_FAILED");
@@ -388,20 +406,20 @@ function resolveLaunchCwd(contextDirectory, inputCwd) {
   if (inputCwd === void 0) return contextDirectory;
   return isAbsolute(inputCwd) ? inputCwd : resolve(contextDirectory, inputCwd);
 }
-async function bestEffortCloseTab(tabId) {
+async function bestEffortCloseTab(tabId, scope) {
   try {
-    await runFor(["tab", "close", tabId], "START_FAILED");
+    await runFor(["tab", "close", tabId], "START_FAILED", scope);
   } catch {
   }
 }
-async function bestEffortClosePane(paneId) {
+async function bestEffortClosePane(paneId, scope) {
   try {
-    await runFor(["pane", "close", paneId], "START_FAILED");
+    await runFor(["pane", "close", paneId], "START_FAILED", scope);
   } catch {
   }
 }
-async function allocateNewTab(contextDirectory, inputCwd, label) {
-  const self = await getSelfContext();
+async function allocateNewTab(contextDirectory, inputCwd, label, scope) {
+  const self = await getSelfContext(scope);
   const launchCwd = resolveLaunchCwd(contextDirectory, inputCwd);
   const created = await runFor(
     [
@@ -414,30 +432,35 @@ async function allocateNewTab(contextDirectory, inputCwd, label) {
       ...label !== void 0 ? ["--label", label] : [],
       "--no-focus"
     ],
-    "START_FAILED"
+    "START_FAILED",
+    scope
   );
   const createdTabId = parseTabCreateResult(created);
   if (createdTabId === void 0) throw startFailure("created tab reported no tab id");
   try {
-    const panes = await runFor(["pane", "list", "--workspace", self.workspace_id], "START_FAILED");
+    const panes = await runFor(
+      ["pane", "list", "--workspace", self.workspace_id],
+      "START_FAILED",
+      scope
+    );
     const rootPanes = filterPanesByTab(panes, createdTabId);
     if (rootPanes.length !== 1 || rootPanes[0] === void 0) {
       throw startFailure("created tab must contain exactly one root pane");
     }
     return {
       paneId: rootPanes[0],
-      rollback: () => bestEffortCloseTab(createdTabId)
+      rollback: () => bestEffortCloseTab(createdTabId, scope)
     };
   } catch (error) {
-    await bestEffortCloseTab(createdTabId);
+    await bestEffortCloseTab(createdTabId, scope);
     throw error;
   }
 }
-async function allocateWith(withName) {
-  const self = await getSelfContext();
-  const anchor = await getAgentContext(withName);
+async function allocateWith(withName, scope) {
+  const self = await getSelfContext(scope);
+  const anchor = await getAgentContext(withName, scope);
   assertSameWorkspace(self, anchor);
-  const anchorPane = await getPaneCwd(anchor.pane_id);
+  const anchorPane = await getPaneCwd(anchor.pane_id, scope);
   if (anchorPane.workspace_id === "" || anchorPane.workspace_id !== self.workspace_id) {
     throw new HerdrLinkError("PEER_NOT_FOUND", AGENT_ERROR_DETAILS.PEER_NOT_FOUND);
   }
@@ -455,24 +478,25 @@ async function allocateWith(withName) {
       anchorPane.cwd,
       "--no-focus"
     ],
-    "START_FAILED"
+    "START_FAILED",
+    scope
   );
   const newPaneId = parsePaneSplitResult(split);
   if (newPaneId === void 0) throw startFailure("pane split returned no created pane id");
   return {
     paneId: newPaneId,
-    rollback: () => bestEffortClosePane(newPaneId)
+    rollback: () => bestEffortClosePane(newPaneId, scope)
   };
 }
 async function startAgent(input, options = {}) {
-  assertHerdrEnvironment();
+  const scope = options.scope;
   const validated = validateStartInput(input);
   const contextDirectory = typeof options.contextDirectory === "string" && options.contextDirectory.trim() !== "" ? options.contextDirectory : process.cwd();
   if (validated.mode === "explicit") {
     const placement = resolvePlacement(validated, void 0);
-    const allocation = placement.kind === "new-tab" ? await allocateNewTab(contextDirectory, validated.cwd, placement.label) : await allocateWith(placement.withName);
+    const allocation = placement.kind === "new-tab" ? await allocateNewTab(contextDirectory, validated.cwd, placement.label, scope) : await allocateWith(placement.withName, scope);
     try {
-      await runStart(validated.name, allocation.paneId, validated.variant);
+      await runStart(validated.name, allocation.paneId, validated.variant, scope);
     } catch (error) {
       await allocation.rollback().catch(() => {
       });
@@ -492,9 +516,9 @@ async function startAgent(input, options = {}) {
     const current = startCursors.get(cursorKey) ?? 0;
     const variantIndex = current % configured.variants.length;
     const variant = configured.variants[variantIndex];
-    const allocation = placement.kind === "new-tab" ? await allocateNewTab(contextDirectory, validated.cwd, placement.label) : await allocateWith(placement.withName);
+    const allocation = placement.kind === "new-tab" ? await allocateNewTab(contextDirectory, validated.cwd, placement.label, scope) : await allocateWith(placement.withName, scope);
     try {
-      await runStart(validated.name, allocation.paneId, variant);
+      await runStart(validated.name, allocation.paneId, variant, scope);
       if (configured.variants.length > 1) {
         startCursors.set(cursorKey, (variantIndex + 1) % configured.variants.length);
       }
@@ -532,9 +556,9 @@ function classifyCliError(error) {
   }
   return void 0;
 }
-async function runHerdr(args) {
-  assertHerdrEnvironment();
-  const binary = process.env.HERDR_BIN_PATH;
+async function runHerdr(args, scope) {
+  if (scope === void 0) assertHerdrEnvironment();
+  const binary = binaryFor(scope);
   try {
     const output = await herdrRunner(binary, args);
     const parsed = JSON.parse(output.stdout);
@@ -599,8 +623,8 @@ function parsePaneInfoResult(value) {
     tab_id: nonEmptyString(pane?.tab_id)
   };
 }
-async function getPaneCwd(paneId) {
-  const response = await runFor(["pane", "get", paneId], "START_FAILED");
+async function getPaneCwd(paneId, scope) {
+  const response = await runFor(["pane", "get", paneId], "START_FAILED", scope);
   return parsePaneInfoResult(response);
 }
 function parsePaneSplitResult(value) {
@@ -647,10 +671,10 @@ function stableName(record) {
 var SELF_PROBE_ATTEMPTS = 3;
 var SELF_PROBE_DELAY_MS = 100;
 var sleepMs = (ms) => new Promise((resolve2) => setTimeout(resolve2, ms));
-async function fetchSelfRecord(pane) {
+async function fetchSelfRecord(pane, scope) {
   for (let attempt = 1; ; attempt += 1) {
     try {
-      return await runFor(["agent", "get", pane], "SELF_UNNAMED");
+      return await runFor(["agent", "get", pane], "SELF_UNNAMED", scope);
     } catch (error) {
       const notDetectedYet = error instanceof HerdrLinkError && error.code === "PEER_NOT_FOUND";
       if (notDetectedYet && attempt < SELF_PROBE_ATTEMPTS) {
@@ -664,22 +688,26 @@ async function fetchSelfRecord(pane) {
     }
   }
 }
-var bootstrapInFlight;
-function ensureSelfName() {
-  bootstrapInFlight ??= ensureSelfNameFlow().finally(() => {
-    bootstrapInFlight = void 0;
-  });
-  return bootstrapInFlight;
-}
-async function ensureSelfNameFlow() {
-  assertHerdrEnvironment();
-  const pane = process.env.HERDR_PANE_ID;
-  if (!pane) {
-    throw selfUnnamed("HERDR_PANE_ID is missing");
+var bootstrapsInFlight = /* @__PURE__ */ new Map();
+function ensureSelfName(scope) {
+  let pane;
+  try {
+    pane = paneFor(scope);
+  } catch (error) {
+    return Promise.reject(error);
   }
-  return establishSelfName(pane, readLiveRecord(await fetchSelfRecord(pane)));
+  const pending = bootstrapsInFlight.get(pane);
+  if (pending) return pending;
+  const started = ensureSelfNameFlow(pane, scope).finally(() => {
+    bootstrapsInFlight.delete(pane);
+  });
+  bootstrapsInFlight.set(pane, started);
+  return started;
 }
-async function establishSelfName(pane, record) {
+async function ensureSelfNameFlow(pane, scope) {
+  return establishSelfName(pane, readLiveRecord(await fetchSelfRecord(pane, scope)), scope);
+}
+async function establishSelfName(pane, record, scope) {
   const existing = stableName(record);
   if (existing) return existing;
   if (record.live === false) {
@@ -687,7 +715,7 @@ async function establishSelfName(pane, record) {
   }
   for (let attempt = 0; attempt < MAX_GENERATED_NAME_ATTEMPTS; attempt += 1) {
     try {
-      await runHerdr(["agent", "rename", pane, generateAgentName()]);
+      await runHerdr(["agent", "rename", pane, generateAgentName()], scope);
     } catch (error) {
       if (error instanceof HerdrCliError && error.cliCode === "agent_name_taken") {
         continue;
@@ -697,23 +725,19 @@ async function establishSelfName(pane, record) {
       }
       throw selfUnnamed();
     }
-    const confirmed = stableName(readLiveRecord(await fetchSelfRecord(pane)));
+    const confirmed = stableName(readLiveRecord(await fetchSelfRecord(pane, scope)));
     if (confirmed) return confirmed;
     throw selfUnnamed();
   }
   throw selfUnnamed();
 }
-async function getSelfContext() {
-  assertHerdrEnvironment();
-  const pane = process.env.HERDR_PANE_ID;
-  if (!pane) {
-    throw selfUnnamed("HERDR_PANE_ID is missing");
-  }
-  let response = await fetchSelfRecord(pane);
+async function getSelfContext(scope) {
+  const pane = paneFor(scope);
+  let response = await fetchSelfRecord(pane, scope);
   let record = readLiveRecord(response);
   if (!stableName(record) && record.live !== false) {
-    await ensureSelfName();
-    response = await fetchSelfRecord(pane);
+    await ensureSelfName(scope);
+    response = await fetchSelfRecord(pane, scope);
     record = readLiveRecord(response);
   }
   const name = stableName(record);
@@ -727,12 +751,11 @@ async function getSelfContext() {
     agent_status: readStatus(response)
   };
 }
-async function getAgentContext(name) {
-  assertHerdrEnvironment();
+async function getAgentContext(name, scope) {
   if (!isValidAgentName(name)) {
     throw new HerdrLinkError("PEER_NOT_FOUND", `target agent name "${name}" is invalid`);
   }
-  const response = await runFor(["agent", "get", name], "PEER_NOT_FOUND");
+  const response = await runFor(["agent", "get", name], "PEER_NOT_FOUND", scope);
   const record = readLiveRecord(response);
   if (record.live === false || !record.name || record.name !== name) {
     throw new HerdrLinkError("PEER_NOT_FOUND", `target agent "${name}" has no valid live record`);
@@ -749,9 +772,9 @@ function assertSameWorkspace(self, target) {
     throw new HerdrLinkError("PEER_NOT_FOUND", AGENT_ERROR_DETAILS.PEER_NOT_FOUND);
   }
 }
-async function listPeers() {
-  const self = await getSelfContext();
-  const response = await runFor(["agent", "list"], "NOT_IN_HERDR");
+async function listPeers(scope) {
+  const self = await getSelfContext(scope);
+  const response = await runFor(["agent", "list"], "NOT_IN_HERDR", scope);
   const peers = [];
   const seen = /* @__PURE__ */ new Set();
   for (const entry of agentList(response)) {
@@ -765,51 +788,50 @@ async function listPeers() {
   }
   return { self: { name: self.name, state: self.agent_status }, peers };
 }
-async function sendMessage(to, message) {
-  const self = await getSelfContext();
-  const target = await getAgentContext(to);
+async function sendMessage(to, message, scope) {
+  const self = await getSelfContext(scope);
+  const target = await getAgentContext(to, scope);
   assertSameWorkspace(self, target);
   const envelope = buildEnvelope({
     from: self.name,
     to: target.name,
     message
   });
-  await runFor(["agent", "prompt", target.name, buildInboundWrapper(envelope)], "SEND_FAILED");
+  await runFor(
+    ["agent", "prompt", target.name, buildInboundWrapper(envelope)],
+    "SEND_FAILED",
+    scope
+  );
   return { status: "sent", id: envelope.id, to: target.name };
 }
-async function getSelfWorkspaceId() {
-  assertHerdrEnvironment();
-  const pane = process.env.HERDR_PANE_ID;
-  if (!pane) {
-    throw new HerdrLinkError("PEER_NOT_FOUND", AGENT_ERROR_DETAILS.PEER_NOT_FOUND);
-  }
-  const response = await runFor(["agent", "get", pane], "NOT_IN_HERDR");
+async function getSelfWorkspaceId(scope) {
+  const pane = paneFor(scope);
+  const response = await runFor(["agent", "get", pane], "NOT_IN_HERDR", scope);
   const record = readLiveRecord(response);
   if (record.live === false || !record.workspace_id) {
     throw new HerdrLinkError("PEER_NOT_FOUND", AGENT_ERROR_DETAILS.PEER_NOT_FOUND);
   }
   return record.workspace_id;
 }
-async function closeAgentPane(agentName) {
-  assertHerdrEnvironment();
+async function closeAgentPane(agentName, scope) {
   if (!isValidAgentName(agentName)) {
     throw new HerdrLinkError("PEER_NOT_FOUND", `target agent name "${agentName}" is invalid`);
   }
-  const selfWorkspaceId = await getSelfWorkspaceId();
-  const target = await getAgentContext(agentName);
+  const selfWorkspaceId = await getSelfWorkspaceId(scope);
+  const target = await getAgentContext(agentName, scope);
   if (target.workspace_id === "" || target.workspace_id !== selfWorkspaceId) {
     throw new HerdrLinkError("PEER_NOT_FOUND", AGENT_ERROR_DETAILS.PEER_NOT_FOUND);
   }
   if (!target.pane_id) {
     throw new HerdrLinkError("PEER_NOT_FOUND", `target agent "${agentName}" has no current pane`);
   }
-  await runFor(["pane", "close", target.pane_id], "CLOSE_FAILED");
+  await runFor(["pane", "close", target.pane_id], "CLOSE_FAILED", scope);
   return { status: "closed", agent: target.name };
 }
 
 // src/mcp.ts
 var MCP_SERVER_NAME = "herdr-link";
-var MCP_SERVER_VERSION = "0.7.0";
+var MCP_SERVER_VERSION = "0.8.0";
 var MCP_PROTOCOL_VERSION = "2025-06-18";
 var TOOLS_LIST_CHANGED = "notifications/tools/list_changed";
 var PARSE_ERROR = -32700;
