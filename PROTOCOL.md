@@ -116,7 +116,10 @@ Herdr Link is the agent channel for the current Herdr workspace.
 - **Layout 参数（direction/ratio/focus）** 是内部机械策略，不进入 model-facing schema。
 - 每次配置模式调用都重新读取当前配置；一个 entry 有多个 variants 时必须声明 `strategy: round-robin`；cursor 按项目配置与 `config_agent` 隔离，仅保存在当前进程内，**仅在启动成功后推进**；启动失败不 retry、不 fallback 到下一 variant。
 - **分配回滚**：Link 创建了新 tab/pane 后若 root-pane 解析或 `agent.start` 失败，best-effort 关闭本次刚创建的 exact tab/pane，再保留 primary 错误；回滚失败不替代 primary 错误，也不自动重试。
-- **Receipt 不携带 topology**：输出固定为 `{ "status": "started", "agent": string, "kind": string }`。
+- **Receipt 不携带 topology**：输出必填三字段为 `{ "status": "started", "agent": string, "kind": string }`，并在 Herdr 报告时附带两个可选目录事实：
+  - `cwd`：Herdr 记录的 pane/workspace 实际目录（落位事实）；
+  - `foreground_cwd`：当前控制该 pane PTY 的进程目录（进程事实），仅当 Herdr 能解析时出现。
+  - 两者只来自本次 `agent start` 返回的 Agent 记录，缺失即省略：不得回填请求中的 `cwd`，不得二次读取，也不构成 durable placement attestation。需要“Agent 进程确实在受信目录内”的调用方必须要求 `foreground_cwd` 存在，并自行与受信期望比较、自行 fail-closed。
 - **正常路径不需要 Herdr CLI wait**：启动是同步提交；Agent 间的回复走 send → 结束当前 turn → 等 inbound 消息，不 poll pane/agent state。
 
 ### 4.3 Tier 1：`herdr_link_peers`

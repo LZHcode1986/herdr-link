@@ -400,6 +400,38 @@ test("MCP server request handler", async (t) => {
     ]);
   });
 
+  await t.test("start output carries the optional directory facts unchanged", async () => {
+    const facts = { cwd: "/worktrees/slice-a", foreground_cwd: "/worktrees/slice-a" };
+    const handler = handlerWith({
+      startAgent: (input) => ok({ status: "started" as const, agent: input.name, kind: "pi", ...facts }),
+    });
+
+    const direct = await handler({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: TOOL_START, arguments: { name: "worker-a", kind: "pi", args: [] } },
+    });
+    assert.deepEqual(
+      JSON.parse((direct?.result as { content: Array<{ text: string }> }).content[0]!.text),
+      { status: "started", agent: "worker-a", kind: "pi", ...facts },
+    );
+
+    const gateway = await handler({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: HERDR_LINK_GATEWAY,
+        arguments: { action: "start", arguments: { name: "worker-b", kind: "pi", args: [] } },
+      },
+    });
+    assert.deepEqual(
+      JSON.parse((gateway?.result as { content: Array<{ text: string }> }).content[0]!.text),
+      { status: "started", agent: "worker-b", kind: "pi", ...facts },
+    );
+  });
+
   await t.test("gateway action-dispatch reaches the canonical executor (fallback for non-refreshing hosts)", async () => {
     const handler = handlerWith();
 

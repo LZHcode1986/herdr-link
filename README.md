@@ -56,6 +56,17 @@ Anyone  → herdr_link_close(agent="worker-a")   # caller-owned decision; a stan
 
 > `herdr_link_start` only executes an already-decided start; it does not choose a business role. Link handles the mechanical placement: a new tab when no `with` anchor is given, or a sibling pane co-located with the `with` anchor agent.
 
+### Start receipt
+
+A successful start always returns `{ "status": "started", "agent", "kind" }` and, when Herdr reports them, the started Agent's directory facts:
+
+```json
+{ "status": "started", "agent": "worker-a", "kind": "pi",
+  "cwd": "/worktrees/slice-a", "foreground_cwd": "/worktrees/slice-a" }
+```
+
+`cwd` is Herdr's pane/workspace directory (where the placement landed); `foreground_cwd` is the directory of the process controlling the pane PTY (the Agent process while it runs) and only appears when Herdr can resolve it. Both are omitted when Herdr reports nothing: Link never echoes the requested `cwd`, never reads a second time to fill them in, and the receipt is a start-time snapshot rather than a durable attestation. A caller that needs to verify placement compares these facts with its own trusted expectation and decides before sending its first business message; a caller that needs process-level proof must require `foreground_cwd` to be present.
+
 ### Project start configuration
 
 The project-level configuration is optional and has one fixed location:

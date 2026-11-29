@@ -383,9 +383,9 @@ async function runStart(
   pane: string,
   variant: ValidatedStartVariant,
   scope?: HerdrScope,
-): Promise<void> {
+): Promise<unknown> {
   try {
-    await runHerdr(
+    return await runHerdr(
       ["agent", "start", name, "--kind", variant.kind, "--pane", pane, "--", ...variant.args],
       scope,
     );
@@ -396,6 +396,34 @@ async function runStart(
     if (error instanceof HerdrLinkError && error.code === "NOT_IN_HERDR") throw error;
     throw operationError(error, "START_FAILED");
   }
+}
+
+/**
+ * Directory facts from a successful `agent start` response.
+ *
+ * Herdr returns the started Agent's live record under `result.agent`, which
+ * carries the pane/workspace `cwd` and — when resolvable — the `foreground_cwd`
+ * of the process controlling the pane PTY (PROTOCOL.md §4.2). Only these two
+ * whitelisted facts cross into the receipt: the record also carries topology
+ * and session fields that must never leave this layer.
+ *
+ * This helper never throws and never substitutes a value: a missing record, a
+ * record for another Agent, or a non-string/empty field simply omits the fact.
+ * `agent start` has already started the Agent by the time this runs, so a
+ * response-shape surprise must not fail an operation that really succeeded.
+ */
+function startDirectoryFacts(
+  response: unknown,
+  expectedName: string,
+): Pick<StartAgentReceipt, "cwd" | "foreground_cwd"> {
+  const record = agentRecord(response);
+  if (!record || record.name !== expectedName) return {};
+  const cwd = nonEmptyString(record.cwd);
+  const foregroundCwd = nonEmptyString(record.foreground_cwd);
+  return {
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(foregroundCwd !== undefined ? { foreground_cwd: foregroundCwd } : {}),
+  };
 }
 
 export interface StartAgentOptions {
@@ -583,13 +611,19 @@ export async function startAgent(
       placement.kind === "new-tab"
         ? await allocateNewTab(contextDirectory, validated.cwd, placement.label, scope)
         : await allocateWith(placement.withName, scope);
+    let response: unknown;
     try {
-      await runStart(validated.name, allocation.paneId, validated.variant, scope);
+      response = await runStart(validated.name, allocation.paneId, validated.variant, scope);
     } catch (error) {
       await allocation.rollback().catch(() => {});
       throw error;
     }
-    return { status: "started", agent: validated.name, kind: validated.variant.kind };
+    return {
+      status: "started",
+      agent: validated.name,
+      kind: validated.variant.kind,
+      ...startDirectoryFacts(response, validated.name),
+    };
   }
 
   const configPath = resolve(contextDirectory, ...START_CONFIG_PATH_PARTS);
@@ -610,11 +644,16 @@ export async function startAgent(
         ? await allocateNewTab(contextDirectory, validated.cwd, placement.label, scope)
         : await allocateWith(placement.withName, scope);
     try {
-      await runStart(validated.name, allocation.paneId, variant, scope);
+      const response = await runStart(validated.name, allocation.paneId, variant, scope);
       if (configured.variants.length > 1) {
         startCursors.set(cursorKey, (variantIndex + 1) % configured.variants.length);
       }
-      return { status: "started", agent: validated.name, kind: variant.kind };
+      return {
+        status: "started",
+        agent: validated.name,
+        kind: variant.kind,
+        ...startDirectoryFacts(response, validated.name),
+      };
     } catch (error) {
       await allocation.rollback().catch(() => {});
       throw error;

@@ -140,7 +140,15 @@ function installRunner(panes: Pane[], mode: "ok" | "unavailable" = "ok") {
       };
     }
     if (args[0] === "agent" && args[1] === "start") {
-      return { stdout: JSON.stringify({ result: { started: true } }), stderr: "" };
+      return {
+        stdout: JSON.stringify({
+          result: {
+            type: "agent_started",
+            agent: { name: String(args[2]), cwd: "/worktrees/slice-a", foreground_cwd: "/worktrees/slice-a" },
+          },
+        }),
+        stderr: "",
+      };
     }
     if (args[0] === "pane" && args[1] === "close") {
       closedPanes.push(String(args[2]));
@@ -344,7 +352,13 @@ test("OpenCode 2 starts an Agent through the attributed pane", async (t) => {
     { action: "start", name: "worker", kind: "pi", args: ["--model", "x"] },
     { sessionID: "session-a" },
   );
-  assert.deepEqual(JSON.parse(started.content ?? ""), { status: "started", agent: "worker", kind: "pi" });
+  assert.deepEqual(JSON.parse(started.content ?? ""), {
+    status: "started",
+    agent: "worker",
+    kind: "pi",
+    cwd: "/worktrees/slice-a",
+    foreground_cwd: "/worktrees/slice-a",
+  });
 });
 
 test("OpenCode 2 rejects an unsupported action", async (t) => {

@@ -1,4 +1,4 @@
-/*! herdr-link bundle runtime=v2 version=0.8.0 */
+/*! herdr-link bundle runtime=v2 version=0.9.0 */
 
 // src/opencode-v2.ts
 import { realpathSync } from "node:fs";
@@ -366,7 +366,7 @@ async function withStartCursorLock(key, operation) {
 }
 async function runStart(name, pane, variant, scope) {
   try {
-    await runHerdr(
+    return await runHerdr(
       ["agent", "start", name, "--kind", variant.kind, "--pane", pane, "--", ...variant.args],
       scope
     );
@@ -374,6 +374,16 @@ async function runStart(name, pane, variant, scope) {
     if (error instanceof HerdrLinkError && error.code === "NOT_IN_HERDR") throw error;
     throw operationError(error, "START_FAILED");
   }
+}
+function startDirectoryFacts(response, expectedName) {
+  const record = agentRecord(response);
+  if (!record || record.name !== expectedName) return {};
+  const cwd = nonEmptyString(record.cwd);
+  const foregroundCwd = nonEmptyString(record.foreground_cwd);
+  return {
+    ...cwd !== void 0 ? { cwd } : {},
+    ...foregroundCwd !== void 0 ? { foreground_cwd: foregroundCwd } : {}
+  };
 }
 function startFailure(detail) {
   return new HerdrLinkError("START_FAILED", detail);
@@ -489,14 +499,20 @@ async function startAgent(input, options = {}) {
   if (validated.mode === "explicit") {
     const placement = resolvePlacement(validated, void 0);
     const allocation = placement.kind === "new-tab" ? await allocateNewTab(contextDirectory, validated.cwd, placement.label, scope) : await allocateWith(placement.withName, scope);
+    let response;
     try {
-      await runStart(validated.name, allocation.paneId, validated.variant, scope);
+      response = await runStart(validated.name, allocation.paneId, validated.variant, scope);
     } catch (error) {
       await allocation.rollback().catch(() => {
       });
       throw error;
     }
-    return { status: "started", agent: validated.name, kind: validated.variant.kind };
+    return {
+      status: "started",
+      agent: validated.name,
+      kind: validated.variant.kind,
+      ...startDirectoryFacts(response, validated.name)
+    };
   }
   const configPath = resolve(contextDirectory, ...START_CONFIG_PATH_PARTS);
   const cursorKey = `${configPath}\0${validated.configAgent}`;
@@ -512,11 +528,16 @@ async function startAgent(input, options = {}) {
     const variant = configured.variants[variantIndex];
     const allocation = placement.kind === "new-tab" ? await allocateNewTab(contextDirectory, validated.cwd, placement.label, scope) : await allocateWith(placement.withName, scope);
     try {
-      await runStart(validated.name, allocation.paneId, variant, scope);
+      const response = await runStart(validated.name, allocation.paneId, variant, scope);
       if (configured.variants.length > 1) {
         startCursors.set(cursorKey, (variantIndex + 1) % configured.variants.length);
       }
-      return { status: "started", agent: validated.name, kind: variant.kind };
+      return {
+        status: "started",
+        agent: validated.name,
+        kind: variant.kind,
+        ...startDirectoryFacts(response, validated.name)
+      };
     } catch (error) {
       await allocation.rollback().catch(() => {
       });

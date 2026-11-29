@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
+## [0.9.0] - 2026-11-29
+
+### Added
+
+- **Start receipts carry the started Agent's actual directory.** A successful `herdr_link_start` now returns Herdr's `cwd` (the pane/workspace directory the placement landed in) and, when Herdr can resolve it, `foreground_cwd` (the directory of the process controlling the pane PTY) next to the unchanged `status` / `agent` / `kind` fields. The facts come from the `agent start` response Link already receives, so there is no extra Herdr call, no new tool, no new gateway action, no new capability and no new error code. They are omitted when Herdr reports nothing: the requested `cwd` is never echoed back, and the receipt is a start-time snapshot rather than a durable placement attestation. Callers that verify placement compare these facts with their own trusted expectation before sending their first business message.
+- Version manifests (`package.json`, `package-lock.json`, `herdr-plugin.toml`, `src/mcp.ts`), the MCP bundle and both OpenCode bundles are unified at `0.9.0`.
+
+### Changed
+
+- `PROTOCOL.md` §4.2 documents the receipt's required fields plus the optional directory facts and their placement/process semantics; `README.md` and `README.zh-CN.md` gain a start-receipt section describing which fact proves what.
+
 ## [0.8.0] - 2026-11-10
 
 ### Fixed

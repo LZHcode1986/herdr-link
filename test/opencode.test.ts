@@ -272,7 +272,15 @@ test("OpenCode adapter environment gating and gateway fallback", async (t) => {
       }
       if (args[0] === "agent" && args[1] === "start") {
         startCalls.push([...args]);
-        return { stdout: JSON.stringify({ result: { accepted: true } }), stderr: "" };
+        return {
+          stdout: JSON.stringify({
+            result: {
+              type: "agent_started",
+              agent: { name: "worker-01", cwd: "/worktrees/slice-a", foreground_cwd: "/worktrees/slice-a" },
+            },
+          }),
+          stderr: "",
+        };
       }
       throw new Error(`unexpected command: ${args.join(" ")}`);
     };
@@ -284,7 +292,13 @@ test("OpenCode adapter environment gating and gateway fallback", async (t) => {
       { action: "start", name: "worker-01", kind: "pi", args: ["--model", "model-x"] },
       "session-start",
     );
-    assert.deepEqual(result, { status: "started", agent: "worker-01", kind: "pi" });
+    assert.deepEqual(result, {
+      status: "started",
+      agent: "worker-01",
+      kind: "pi",
+      cwd: "/worktrees/slice-a",
+      foreground_cwd: "/worktrees/slice-a",
+    });
     assert.deepEqual(startCalls, [
       ["agent", "start", "worker-01", "--kind", "pi", "--pane", "wS:p1", "--", "--model", "model-x"],
     ]);

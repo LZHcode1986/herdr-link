@@ -1,20 +1,20 @@
 {
   "name": "herdr-link",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "bundles": {
     "v1": {
       "runtime": "v1",
       "file": "dist/herdr-link.opencode.js",
-      "version": "0.8.0",
-      "bytes": 37645,
-      "sha256": "acaa9b4f01dedc2b159bd5371de050132d387a6b5252cf322e957754011dd1ab"
+      "version": "0.9.0",
+      "bytes": 38251,
+      "sha256": "cd35cb76414f10d0297fef4c9387112c4e4bf16cb4b4cf4e5f7597e10408591b"
     },
     "v2": {
       "runtime": "v2",
       "file": "dist/herdr-link.opencode-v2.js",
-      "version": "0.8.0",
-      "bytes": 41449,
-      "sha256": "d7748c0f2daf6e2d281e90aa1bda310d21ec5e3b846d5e44b2eed97a3b713d79"
+      "version": "0.9.0",
+      "bytes": 42055,
+      "sha256": "ff7d56a38c71e1354c5a26e789add8b60445cbdca9951faf94f2430784b84160"
     }
   }
 }

@@ -116,6 +116,16 @@ export interface StartAgentReceipt {
   status: "started";
   agent: string;
   kind: string;
+  /**
+   * Herdr-reported pane/workspace cwd at start time (placement fact). Omitted
+   * when Herdr reports no usable value; never filled from the requested `cwd`.
+   */
+  cwd?: string;
+  /**
+   * Herdr-reported cwd of the process currently controlling the pane PTY
+   * (process fact). Omitted when Herdr cannot resolve it.
+   */
+  foreground_cwd?: string;
 }
 
 /** Shared model-facing description; placement semantics live in the start section. */

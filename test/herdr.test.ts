@@ -131,6 +131,11 @@ interface StartTopologyOptions {
   /** Replaces the pane list response used for root-pane resolution. */
   paneListOverride?: (panes: MockPane[]) => unknown;
   /** When set, `tab close` rejects (rollback failure). */
+  /**
+   * Supplies the `agent start` record Herdr reports for the started Agent.
+   * Omitted: the minimal `{ accepted: true }` response (no directory facts).
+   */
+  startAgentRecord?: (name: string, paneId: string) => Record<string, unknown> | undefined;
   failTabClose?: boolean;
 }
 
@@ -222,7 +227,9 @@ function startTopologyHandler(options: StartTopologyOptions = {}): { handler: Mo
         startFailures -= 1;
         throw cliError("agent_not_ready", "pane is not ready");
       }
-      return { result: { accepted: true } };
+      const record = options.startAgentRecord?.(args[2]!, paramAfter(args, "--pane") ?? "");
+      if (record === undefined) return { result: { accepted: true } };
+      return { result: { type: "agent_started", argv: [], agent: record } };
     }
     throw new Error(`unexpected mock args: ${args.join(" ")}`);
   };
@@ -1389,6 +1396,164 @@ test("Herdr control layer", async (t) => {
         assert.equal(calls.some((call) => call.args[0] === "pane" && call.args[1] === "split"), false);
         // The pane was read; the mismatch was detected after the read.
         assert.deepEqual(calls.at(-1)!.args, ["pane", "get", "w1:p2"]);
+      });
+    });
+  });
+
+  await t.test("start receipt: reports the directory facts Herdr returns for the new Agent", async () => {
+    await withTempProject(undefined, async () => {
+      resetStartStateForTests();
+      const { handler } = startTopologyHandler({
+        startAgentRecord: (name, paneId) => ({
+          name,
+          pane_id: paneId,
+          tab_id: "wS:t1",
+          workspace_id: "ws-1",
+          terminal_id: "term_1",
+          cwd: "/worktrees/slice-a",
+          foreground_cwd: "/worktrees/slice-a",
+        }),
+      });
+      await withMock(handler, async () => {
+        const receipt = await startAgent({ name: "worker-01", kind: "pi", args: [] });
+        assert.deepEqual(receipt, {
+          status: "started",
+          agent: "worker-01",
+          kind: "pi",
+          cwd: "/worktrees/slice-a",
+          foreground_cwd: "/worktrees/slice-a",
+        });
+        // Herdr's record also carries topology ids; the receipt never does.
+        assert.deepEqual(Object.keys(receipt).sort(), ["agent", "cwd", "foreground_cwd", "kind", "status"]);
+      });
+    });
+  });
+
+  await t.test("start receipt: with placement reports the new sibling pane's directory facts", async () => {
+    await withTempProject(undefined, async () => {
+      resetStartStateForTests();
+      const { handler } = startTopologyHandler({
+        anchors: { "worker-01": { name: "worker-01", workspace_id: "ws-1", pane_id: "w1:p2", agent_status: "working" } },
+        initialPanes: [{ pane_id: "w1:p2", tab_id: "w1:t1", workspace_id: "ws-1", cwd: "/worktrees/slice-a" }],
+        startAgentRecord: (name, paneId) => ({
+          name,
+          pane_id: paneId,
+          cwd: "/worktrees/slice-a",
+          foreground_cwd: "/worktrees/slice-a",
+        }),
+      });
+      await withMock(handler, async (calls) => {
+        const receipt = await startAgent({ name: "cv-01", kind: "pi", args: [], with: "worker-01" });
+        assert.deepEqual(receipt, {
+          status: "started",
+          agent: "cv-01",
+          kind: "pi",
+          cwd: "/worktrees/slice-a",
+          foreground_cwd: "/worktrees/slice-a",
+        });
+        assert.equal(calls.some((call) => call.args[0] === "tab" && call.args[1] === "create"), false);
+      });
+    });
+  });
+
+  await t.test("start receipt: a missing foreground_cwd is omitted, never backfilled", async () => {
+    await withTempProject(undefined, async () => {
+      resetStartStateForTests();
+      const { handler } = startTopologyHandler({
+        startAgentRecord: (name) => ({ name, cwd: "/worktrees/actual" }),
+      });
+      await withMock(handler, async () => {
+        const receipt = await startAgent({ name: "worker-04", kind: "pi", args: [], cwd: "/worktrees/declared" });
+        assert.deepEqual(receipt, {
+          status: "started",
+          agent: "worker-04",
+          kind: "pi",
+          cwd: "/worktrees/actual",
+        });
+        assert.equal("foreground_cwd" in receipt, false);
+      });
+    });
+  });
+
+  await t.test("start receipt: a missing cwd is omitted without a second agent read", async () => {
+    await withTempProject(undefined, async () => {
+      resetStartStateForTests();
+      const { handler } = startTopologyHandler({
+        startAgentRecord: (name) => ({ name, foreground_cwd: "/worktrees/actual" }),
+      });
+      await withMock(handler, async (calls) => {
+        const receipt = await startAgent({ name: "worker-05", kind: "pi", args: [] });
+        assert.deepEqual(receipt, {
+          status: "started",
+          agent: "worker-05",
+          kind: "pi",
+          foreground_cwd: "/worktrees/actual",
+        });
+        assert.equal("cwd" in receipt, false);
+        // No fallback read: the only agent.get is the caller's self resolution.
+        assert.deepEqual(
+          calls.filter((call) => call.args[0] === "agent" && call.args[1] === "get").map((call) => call.args[2]),
+          ["self-pane"],
+        );
+      });
+    });
+  });
+
+  await t.test("start receipt: empty directory strings are omitted", async () => {
+    await withTempProject(undefined, async () => {
+      resetStartStateForTests();
+      const { handler } = startTopologyHandler({
+        startAgentRecord: (name) => ({ name, cwd: "", foreground_cwd: "" }),
+      });
+      await withMock(handler, async () => {
+        const receipt = await startAgent({ name: "worker-06", kind: "pi", args: [] });
+        assert.deepEqual(receipt, { status: "started", agent: "worker-06", kind: "pi" });
+      });
+    });
+  });
+
+  await t.test("start receipt: a record for another Agent yields no directory facts and no failure", async () => {
+    await withTempProject(undefined, async () => {
+      resetStartStateForTests();
+      const { handler } = startTopologyHandler({
+        startAgentRecord: () => ({ name: "someone-else", cwd: "/elsewhere", foreground_cwd: "/elsewhere" }),
+      });
+      await withMock(handler, async () => {
+        const receipt = await startAgent({ name: "worker-07", kind: "pi", args: [] });
+        assert.deepEqual(receipt, { status: "started", agent: "worker-07", kind: "pi" });
+      });
+    });
+  });
+
+  await t.test("start receipt: the requested cwd is never echoed as the actual one", async () => {
+    await withTempProject(undefined, async () => {
+      resetStartStateForTests();
+      const { handler } = startTopologyHandler({
+        startAgentRecord: (name) => ({ name, cwd: "/worktrees/actual", foreground_cwd: "/worktrees/actual" }),
+      });
+      await withMock(handler, async (calls) => {
+        const receipt = await startAgent({ name: "worker-08", kind: "pi", args: [], cwd: "/worktrees/declared" });
+        assert.equal(receipt.cwd, "/worktrees/actual");
+        assert.deepEqual(calls[1]!.args, [
+          "tab", "create", "--workspace", "ws-1", "--cwd", "/worktrees/declared", "--no-focus",
+        ]);
+      });
+    });
+  });
+
+  await t.test("start receipt: a failed start keeps its error and reports no directory facts", async () => {
+    await withTempProject(undefined, async () => {
+      resetStartStateForTests();
+      const { handler } = startTopologyHandler({
+        startFailures: 1,
+        startAgentRecord: (name) => ({ name, cwd: "/worktrees/actual" }),
+      });
+      await withMock(handler, async (calls) => {
+        await assert.rejects(
+          startAgent({ name: "worker-09", kind: "pi", args: [] }),
+          matchesCode("START_FAILED"),
+        );
+        assert.deepEqual(calls.at(-1)!.args, ["tab", "close", "wS:t1"]);
       });
     });
   });

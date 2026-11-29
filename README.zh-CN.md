@@ -56,6 +56,17 @@ Agent B → herdr_link_send(to="A", message="结果或 done")
 
 > `herdr_link_start` 只执行调用方已经作出的启动选择，不选择业务角色。placement 由 Link 机械处理：未给出 `with` anchor 时新建 tab；给出 `with` anchor 时与 anchor 同 tab 并排。
 
+### start 回执
+
+成功的 start 一定返回 `{ "status": "started", "agent", "kind" }`；当 Herdr 报告时，还附带该 Agent 的目录事实：
+
+```json
+{ "status": "started", "agent": "worker-a", "kind": "pi",
+  "cwd": "/worktrees/slice-a", "foreground_cwd": "/worktrees/slice-a" }
+```
+
+`cwd` 是 Herdr 记录的 pane/workspace 目录（落位到了哪里）；`foreground_cwd` 是当前控制该 pane PTY 的进程目录（Agent 运行时即 Agent 进程目录），仅在 Herdr 能解析时出现。两者缺失即省略：Link 不用请求里的 `cwd` 补齐、不做第二次读取，回执只是启动那一刻的快照，不构成 durable attestation。需要核对落位的调用方应把这两个事实与自己的受信期望比较，并在发送首条业务消息前作出决定；需要“进程级”证据的调用方必须要求 `foreground_cwd` 存在。
+
 ### 项目级 start 配置
 
 项目级配置是可选的，固定位置为：
