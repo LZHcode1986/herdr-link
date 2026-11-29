@@ -2,8 +2,11 @@ name: Release
 
 # Publishes to npm from CI so every release carries signed provenance
 # (Sigstore): the package page then proves which repo/commit/workflow
-# built the tarball. Requires the NPM_TOKEN repo secret (an npm
-# Automation token — interactive tokens are forced through web OTP).
+# built the tarball. Authentication uses npm trusted publishing (OIDC):
+# the package's trusted publisher is bound to this repository and to this
+# workflow file, so no long-lived npm token exists (npm removed classic
+# tokens in November 2025). Requires npm >= 11.5.1 — Node 24 bundles it,
+# while Node 22 only ships npm 10.x — and the `id-token: write` permission.
 
 on:
   push:
@@ -47,7 +50,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          # Node 24 bundles npm >= 11.5.1, the trusted-publishing requirement.
+          node-version: 24
           registry-url: https://registry.npmjs.org/
       - run: npm ci
       - run: npm run typecheck
@@ -64,11 +68,9 @@ jobs:
           tar -xzf "$tarball" -C "$pack_dir/extracted"
           node scripts/check-opencode-bundles.mjs --root "$pack_dir/extracted/package"
           node scripts/check-mcp-bundle.mjs --root "$pack_dir/extracted/package"
-      - name: Publish to npm with provenance
+      - name: Publish to npm with provenance (trusted publishing)
         if: ${{ !inputs.dry_run }}
         run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   # GitHub Releases were created by hand (and v0.7.0 missed one). The tag is the
   # single source of truth, so the release is built from the same tag that was
